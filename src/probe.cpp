@@ -63,7 +63,7 @@ static std::wstring g_dump_dir;
 static void note(const char *fmt, ...)
 {
     std::lock_guard<std::mutex> lock(g_log_mutex);
-    if (!g_log || g_log_lines >= 3000)
+    if (!g_log || g_log_lines >= 5000)
         return;
     ++g_log_lines;
     char text[2048];
@@ -101,11 +101,12 @@ struct shader_info
     unsigned hash = 0;
     std::string names;     // the flagged identifier strings
     unsigned detail_logged = 0;
+    bool priority = false; // names that say motion blur, velocity or temporal AA: logged first and in full
 };
 
 static std::unordered_map<void *, shader_info> g_flagged;
 static std::shared_mutex g_flagged_mutex;
-static unsigned g_flagged_count = 0, g_dumped = 0, g_detail_total = 0;
+static unsigned g_flagged_count = 0, g_dumped = 0, g_dumped_priority = 0, g_detail_total = 0, g_priority_logged = 0;
 
 static bool contains_ci(const std::string &text, const char *needle)
 {
@@ -157,11 +158,13 @@ static std::vector<std::string> identifier_runs(const void *code, size_t size)
     return out;
 }
 
-static void dump_shader(const void *code, size_t size, unsigned hash, bool compute)
+static void dump_shader(const void *code, size_t size, unsigned hash, bool compute, bool priority)
 {
-    if (g_dumped >= 60 || g_dump_dir.empty())
+    // Engines with many shader permutations (Unreal) create hundreds; the ones
+    // that matter get their own allowance.
+    if (g_dump_dir.empty() || (priority ? g_dumped_priority >= 120 : g_dumped >= 40))
         return;
-    ++g_dumped;
+    ++(priority ? g_dumped_priority : g_dumped);
     wchar_t name[64];
     swprintf(name, 64, L"\\%s_%08X.cso", compute ? L"cs" : L"ps", hash);
     FILE *f = _wfopen((g_dump_dir + name).c_str(), L"wb");
@@ -272,18 +275,20 @@ static void on_init_pipeline(device *dev, pipeline_layout, uint32_t count, const
         info.compute = cs;
         info.hash = fnv1a(desc->code, desc->code_size);
         info.names = names;
+        info.priority = contains_ci(names, "motionblur") || contains_ci(names, "velocity") ||
+                        contains_ci(names, "temporalaa") || contains_ci(names, "motion_blur");
         {
             std::unique_lock<std::shared_mutex> lock(g_flagged_mutex);
             g_flagged[reinterpret_cast<void *>(pipe.handle)] = info;
             ++g_flagged_count;
         }
-        if (g_flagged_count <= 30)
+        if (g_flagged_count <= 30 || (info.priority && g_priority_logged++ < 60))
         {
             note("flagged %s shader %p hash %08X, %zu bytes, names:%s", cs ? "compute" : "pixel",
                  reinterpret_cast<void *>(pipe.handle), info.hash, desc->code_size, names.c_str());
             log_reflection(desc->code, desc->code_size, info.hash);
         }
-        dump_shader(desc->code, desc->code_size, info.hash, cs);
+        dump_shader(desc->code, desc->code_size, info.hash, cs, info.priority);
     }
 }
 
@@ -492,7 +497,7 @@ static void process(command_list *cmd, bool compute_call)
     if (!compute_call && g_frame >= 60 && g_frame < 360)
         survey(ctx);
 
-    if (g_flagged_count == 0 || g_detail_total >= 40)
+    if (g_flagged_count == 0 || g_detail_total >= 90)
         return;
 
     void *shader = nullptr;
@@ -519,8 +524,10 @@ static void process(command_list *cmd, bool compute_call)
             return;
         info = it->second;
     }
-    // A few draws of each flagged shader, once the game is running.
-    if (g_frame < 30)
+    // A few draws of each flagged shader, once the game is running. The first
+    // 40 logs are for anything flagged; the rest only for motion blur, velocity
+    // and temporal AA shaders.
+    if (g_frame < 30 || (!info.priority && g_detail_total >= 40))
         return;
     {
         std::unique_lock<std::shared_mutex> flock(g_flagged_mutex);
@@ -568,11 +575,11 @@ static void on_present(effect_runtime *)
     std::lock_guard<std::mutex> lock(g_state_mutex);
     ++g_frame;
     if (g_frame == 30)
-        note("frame 30: %u flagged shaders so far, %u saved", g_flagged_count, g_dumped);
+        note("frame 30: %u flagged shaders so far, %u saved (%u of them motion blur, velocity or temporal AA)", g_flagged_count, g_dumped + g_dumped_priority, g_dumped_priority);
     if (g_frame == 360)
         log_survey();
     if (g_frame == 1800)
-        note("frame 1800: %u flagged shaders, %u saved, %u detail logs", g_flagged_count, g_dumped, g_detail_total);
+        note("frame 1800: %u flagged shaders, %u saved, %u detail logs", g_flagged_count, g_dumped + g_dumped_priority, g_detail_total);
 }
 
 BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
