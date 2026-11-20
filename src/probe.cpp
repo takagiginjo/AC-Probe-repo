@@ -106,6 +106,21 @@ struct shader_info
 
 static std::unordered_map<void *, shader_info> g_flagged;
 static std::shared_mutex g_flagged_mutex;
+
+// Every pixel and compute shader the game creates, kept so that the ones found
+// by what they do, rather than by their names, can be saved later. Engines that
+// strip the names (Unreal's shipping builds) leave nothing to scan for.
+struct stored_shader
+{
+    std::vector<unsigned char> code;
+    unsigned hash = 0;
+    bool compute = false;
+};
+static std::unordered_map<void *, stored_shader> g_all;
+static std::shared_mutex g_all_mutex;
+static size_t g_all_bytes = 0;
+static std::unordered_map<void *, unsigned> g_checked; // draws examined per shader, by what it binds
+static unsigned g_velocity_logged = 0;
 static unsigned g_flagged_count = 0, g_dumped = 0, g_dumped_priority = 0, g_detail_total = 0, g_priority_logged = 0;
 
 static bool contains_ci(const std::string &text, const char *needle)
@@ -251,6 +266,21 @@ static void on_init_pipeline(device *dev, pipeline_layout, uint32_t count, const
         if (!desc || !desc->code || desc->code_size == 0)
             continue;
 
+        const unsigned all_hash = fnv1a(desc->code, desc->code_size);
+        {
+            std::unique_lock<std::shared_mutex> lock(g_all_mutex);
+            if (g_all_bytes + desc->code_size <= (size_t(300) << 20))
+            {
+                stored_shader st;
+                st.code.assign(static_cast<const unsigned char *>(desc->code),
+                               static_cast<const unsigned char *>(desc->code) + desc->code_size);
+                st.hash = all_hash;
+                st.compute = cs;
+                g_all_bytes += desc->code_size;
+                g_all[reinterpret_cast<void *>(pipe.handle)] = std::move(st);
+            }
+        }
+
         std::string names;
         unsigned found = 0;
         for (const std::string &run : identifier_runs(desc->code, desc->code_size))
@@ -273,7 +303,7 @@ static void on_init_pipeline(device *dev, pipeline_layout, uint32_t count, const
 
         shader_info info;
         info.compute = cs;
-        info.hash = fnv1a(desc->code, desc->code_size);
+        info.hash = all_hash;
         info.names = names;
         info.priority = contains_ci(names, "motionblur") || contains_ci(names, "velocity") ||
                         contains_ci(names, "temporalaa") || contains_ci(names, "motion_blur");
@@ -294,8 +324,17 @@ static void on_init_pipeline(device *dev, pipeline_layout, uint32_t count, const
 
 static void on_destroy_pipeline(device *, pipeline pipe)
 {
-    std::unique_lock<std::shared_mutex> lock(g_flagged_mutex);
-    g_flagged.erase(reinterpret_cast<void *>(pipe.handle));
+    {
+        std::unique_lock<std::shared_mutex> lock(g_flagged_mutex);
+        g_flagged.erase(reinterpret_cast<void *>(pipe.handle));
+    }
+    std::unique_lock<std::shared_mutex> lock(g_all_mutex);
+    auto it = g_all.find(reinterpret_cast<void *>(pipe.handle));
+    if (it != g_all.end())
+    {
+        g_all_bytes -= it->second.code.size();
+        g_all.erase(it);
+    }
 }
 
 //----------------------------------------------------------------------------
@@ -480,6 +519,88 @@ static void log_survey()
 //----------------------------------------------------------------------------
 // Events
 
+static bool is_velocity_format(DXGI_FORMAT f)
+{
+    return f == DXGI_FORMAT_R16G16_UNORM || f == DXGI_FORMAT_R16G16_FLOAT || f == DXGI_FORMAT_R16G16_SNORM ||
+           f == DXGI_FORMAT_R16G16_TYPELESS;
+}
+
+// For shaders that were not flagged by name: the first few draws of each are
+// looked at, and one that reads or writes a screen-sized two-channel 16-bit
+// texture (what a velocity buffer is) is logged in full and saved.
+static void check_by_binding(ID3D11DeviceContext *ctx, void *shader, bool compute)
+{
+    if (g_frame < 30 || g_frame >= 600 || g_velocity_logged >= 60)
+        return;
+    unsigned &n = g_checked[shader];
+    if (n >= 3)
+        return;
+    ++n;
+
+    bool reader = false, writer = false;
+    ID3D11ShaderResourceView *srvs[128] = {};
+    if (compute)
+        ctx->CSGetShaderResources(0, 128, srvs);
+    else
+        ctx->PSGetShaderResources(0, 128, srvs);
+    for (UINT i = 0; i < 128; ++i)
+    {
+        if (!srvs[i])
+            continue;
+        ComPtr<ID3D11Resource> r;
+        srvs[i]->GetResource(r.GetAddressOf());
+        ComPtr<ID3D11Texture2D> t;
+        if (r && SUCCEEDED(r.As(&t)))
+        {
+            D3D11_TEXTURE2D_DESC d = {};
+            t->GetDesc(&d);
+            if (d.Width >= 960 && d.SampleDesc.Count == 1 && is_velocity_format(d.Format))
+                reader = true;
+        }
+        srvs[i]->Release();
+    }
+    if (!compute)
+    {
+        ComPtr<ID3D11RenderTargetView> rtv;
+        ctx->OMGetRenderTargets(1, rtv.GetAddressOf(), nullptr);
+        if (rtv)
+        {
+            ComPtr<ID3D11Resource> r;
+            rtv->GetResource(r.GetAddressOf());
+            ComPtr<ID3D11Texture2D> t;
+            if (r && SUCCEEDED(r.As(&t)))
+            {
+                D3D11_TEXTURE2D_DESC d = {};
+                t->GetDesc(&d);
+                if (d.Width >= 960 && d.SampleDesc.Count == 1 && is_velocity_format(d.Format))
+                    writer = true;
+            }
+        }
+    }
+    if (!reader && !writer)
+        return;
+
+    ++g_velocity_logged;
+    shader_info info;
+    info.compute = compute;
+    info.names = reader ? " (reads a velocity-like texture) " : " (writes a velocity-like target) ";
+    std::vector<unsigned char> code;
+    {
+        std::shared_lock<std::shared_mutex> lock(g_all_mutex);
+        auto it = g_all.find(shader);
+        if (it != g_all.end())
+        {
+            info.hash = it->second.hash;
+            code = it->second.code;
+        }
+    }
+    note("velocity-like %s %p hash %08X, %zu bytes:%s", compute ? "compute shader" : "pixel shader", shader, info.hash,
+         code.size(), info.names.c_str());
+    log_detail(ctx, info, shader);
+    if (!code.empty())
+        dump_shader(code.data(), code.size(), info.hash, compute, true);
+}
+
 static void process(command_list *cmd, bool compute_call)
 {
     if (cmd->get_device()->get_api() != device_api::d3d11)
@@ -496,9 +617,6 @@ static void process(command_list *cmd, bool compute_call)
 
     if (!compute_call && g_frame >= 60 && g_frame < 360)
         survey(ctx);
-
-    if (g_flagged_count == 0 || g_detail_total >= 90)
-        return;
 
     void *shader = nullptr;
     ComPtr<ID3D11PixelShader> ps;
@@ -517,13 +635,23 @@ static void process(command_list *cmd, bool compute_call)
         return;
 
     shader_info info;
+    bool flagged = false;
     {
         std::shared_lock<std::shared_mutex> flock(g_flagged_mutex);
         auto it = g_flagged.find(shader);
-        if (it == g_flagged.end())
-            return;
-        info = it->second;
+        if (it != g_flagged.end())
+        {
+            info = it->second;
+            flagged = true;
+        }
     }
+    if (!flagged)
+    {
+        check_by_binding(ctx, shader, compute_call);
+        return;
+    }
+    if (g_detail_total >= 90)
+        return;
     // A few draws of each flagged shader, once the game is running. The first
     // 40 logs are for anything flagged; the rest only for motion blur, velocity
     // and temporal AA shaders.
@@ -575,11 +703,12 @@ static void on_present(effect_runtime *)
     std::lock_guard<std::mutex> lock(g_state_mutex);
     ++g_frame;
     if (g_frame == 30)
-        note("frame 30: %u flagged shaders so far, %u saved (%u of them motion blur, velocity or temporal AA)", g_flagged_count, g_dumped + g_dumped_priority, g_dumped_priority);
+        note("frame 30: %u flagged shaders so far, %u saved (%u of them motion blur, velocity or temporal AA); %zu shaders kept, %zu MB",
+             g_flagged_count, g_dumped + g_dumped_priority, g_dumped_priority, g_all.size(), g_all_bytes >> 20);
     if (g_frame == 360)
         log_survey();
     if (g_frame == 1800)
-        note("frame 1800: %u flagged shaders, %u saved, %u detail logs", g_flagged_count, g_dumped + g_dumped_priority, g_detail_total);
+        note("frame 1800: %u flagged shaders, %u saved, %u detail logs, %u velocity-like", g_flagged_count, g_dumped + g_dumped_priority, g_detail_total, g_velocity_logged);
 }
 
 BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
