@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 #include <algorithm>
+#include <utility>
 using namespace reshade::api;
 extern "C" __declspec(dllexport) const char *NAME="Legion DX12 Probe";
 extern "C" __declspec(dllexport) const char *DESCRIPTION="Read-only DX12 resource and pipeline survey.";
@@ -19,7 +20,19 @@ static std::wstring dir;
 static unsigned frame=0, lines=0, dumps=0, copies=0, resource_lines=0, view_lines=0, pipeline_lines=0;
 struct Tex {unsigned w,h,f;};
 struct View {uint64_t res; unsigned fmt;};
-struct State {uint64_t pipe=0;};
+struct Range {unsigned param,binding,count,type;};
+struct Table {uint64_t layout=0; descriptor_table table={0};};
+struct State {uint64_t pipe=0,compute=0; std::unordered_map<unsigned,Table> graphics_tables,compute_tables; std::vector<resource_view> rt;};
+struct Entry {uint64_t res=0; unsigned fmt=0,type=0;};
+static std::unordered_map<uint64_t,std::vector<Range>> layouts;
+static std::unordered_map<uint64_t,std::unordered_map<uint32_t,Entry>> heaps;
+static std::unordered_map<uint64_t,std::vector<std::pair<uint64_t,std::vector<unsigned char>>>> bytecodes;
+static std::unordered_set<uint64_t> focus_seen,focus_dumped;
+static size_t stored_bytes=0;
+static unsigned focus_lines=0;
+static bool candidate(unsigned f){return f>=33&&f<=38 || f==16||f==15||f==17||f==18;}
+static bool location(device*d,descriptor_table t,unsigned binding,descriptor_heap &heap,uint32_t &offset){if(!t.handle)return false;d->get_descriptor_heap_offset(t,binding,0,&heap,&offset);return heap.handle!=0;}
+
 static std::unordered_map<uint64_t,Tex> textures;
 static std::unordered_map<uint64_t,View> views;
 static std::unordered_map<command_list*,State> states;
@@ -51,11 +64,21 @@ static void on_pipeline(device*d,pipeline_layout layout,uint32_t n,const pipelin
    if(!a[k].code||!a[k].code_size||a[k].code_size>4*1024*1024)continue;
    auto h=hash(a[k].code,a[k].code_size);
    if(pipeline_lines++<12000)fprintf(logfile,"PIPE %llx layout=%llx %s hash=%016llx bytes=%zu\n",(unsigned long long)p.handle,(unsigned long long)layout.handle,cs?"CS":"PS",(unsigned long long)h,a[k].code_size);
-   if(dumps<2048&&dumped.insert(h).second){wchar_t name[96];swprintf(name,96,L"\\%ls_%016llx.cso",cs?L"CS":L"PS",(unsigned long long)h);FILE*f=_wfopen((dir+name).c_str(),L"wb");if(f){size_t wrote=fwrite(a[k].code,1,a[k].code_size,f);fclose(f);if(wrote==a[k].code_size)++dumps;else fprintf(logfile,"DUMP_WRITE_FAILED %016llx\n",(unsigned long long)h);}else fprintf(logfile,"DUMP_OPEN_FAILED %016llx\n",(unsigned long long)h);}
+   if(stored_bytes+a[k].code_size<=256ull*1024*1024){auto &list=bytecodes[p.handle];bool exists=false;for(auto &x:list)if(x.first==h)exists=true;if(!exists){auto *b=(const unsigned char*)a[k].code;list.push_back({h,std::vector<unsigned char>(b,b+a[k].code_size)});stored_bytes+=a[k].code_size;}}
+   if(dumps<64&&dumped.insert(h).second){wchar_t name[96];swprintf(name,96,L"\\%ls_%016llx.cso",cs?L"CS":L"PS",(unsigned long long)h);FILE*f=_wfopen((dir+name).c_str(),L"wb");if(f){size_t wrote=fwrite(a[k].code,1,a[k].code_size,f);fclose(f);if(wrote==a[k].code_size)++dumps;else fprintf(logfile,"DUMP_WRITE_FAILED %016llx\n",(unsigned long long)h);}else fprintf(logfile,"DUMP_OPEN_FAILED %016llx\n",(unsigned long long)h);}
   }
  }
 }
-static void on_bind(command_list*c,pipeline_stage,pipeline p){if(!dx(c->get_device()))return;std::lock_guard<std::mutex> l(mx);if(active())states[c].pipe=p.handle;}
+static void on_bind(command_list*c,pipeline_stage stage,pipeline p){if(!dx(c->get_device()))return;std::lock_guard<std::mutex> l(mx);if(!active())return;auto &st=states[c];if(unsigned(stage)&unsigned(pipeline_stage::compute_shader))st.compute=p.handle;if(unsigned(stage)&unsigned(pipeline_stage::pixel_shader))st.pipe=p.handle;}
+static void on_layout(device*d,uint32_t n,const pipeline_layout_param*p,pipeline_layout h){
+ if(!dx(d))return;std::lock_guard<std::mutex> l(mx);auto &out=layouts[h.handle];out.clear();
+ for(unsigned i=0;i<n;i++){auto add=[&](const descriptor_range&r){if(r.type==descriptor_type::shader_resource_view||r.type==descriptor_type::unordered_access_view)out.push_back({i,r.binding,std::min(r.count,256u),unsigned(r.type)});};
+ if(p[i].type==pipeline_layout_param_type::descriptor_table)for(unsigned j=0;j<p[i].descriptor_table.count;j++)add(p[i].descriptor_table.ranges[j]);
+ if(p[i].type==pipeline_layout_param_type::descriptor_table_with_flags)for(unsigned j=0;j<p[i].descriptor_table_with_flags.count;j++)add(p[i].descriptor_table_with_flags.ranges[j]);
+ }}
+static void on_destroy_layout(device*d,pipeline_layout h){if(!dx(d))return;std::lock_guard<std::mutex> l(mx);layouts.erase(h.handle);}
+static void on_destroy_pipe(device*d,pipeline p){if(!dx(d))return;std::lock_guard<std::mutex> l(mx);auto i=bytecodes.find(p.handle);if(i!=bytecodes.end()){for(auto &x:i->second)stored_bytes-=x.second.size();bytecodes.erase(i);}}
+
 static void on_destroy_list(command_list*c){std::lock_guard<std::mutex> l(mx);states.erase(c);}
 static void emit(command_list*c,resource_view v,const char*kind,unsigned slot){
  auto it=views.find(v.handle);if(it==views.end())return;
@@ -64,34 +87,65 @@ static void emit(command_list*c,resource_view v,const char*kind,unsigned slot){
  if(!seen.insert(key).second)return;
  if(lines++<20000)fprintf(logfile,"BIND frame=%u pipe=%llx %s slot=%u view=%llx res=%llx %ux%u fmt=%u\n",frame,(unsigned long long)p,kind,slot,(unsigned long long)v.handle,(unsigned long long)it->second.res,t->second.w,t->second.h,it->second.fmt);
 }
-static void on_rt(command_list*c,uint32_t n,const resource_view*v,resource_view ds){if(!dx(c->get_device()))return;std::lock_guard<std::mutex> l(mx);if(!active())return;for(uint32_t i=0;i<n;i++)emit(c,v[i],"RTV",i);emit(c,ds,"DSV",0);}
+static void on_rt(command_list*c,uint32_t n,const resource_view*v,resource_view ds){if(!dx(c->get_device()))return;std::lock_guard<std::mutex> l(mx);if(!active())return;states[c].rt.clear();if(v)for(uint32_t i=0;i<n;i++){states[c].rt.push_back(v[i]);emit(c,v[i],"RTV",i);}emit(c,ds,"DSV",0);}
 static void on_push(command_list*c,shader_stage,pipeline_layout,uint32_t param,const descriptor_table_update&u){
  if(!dx(c->get_device()))return;std::lock_guard<std::mutex> l(mx);if(!active()||!u.descriptors)return;
  if(u.type!=descriptor_type::shader_resource_view&&u.type!=descriptor_type::unordered_access_view)return;
  auto*v=(const resource_view*)u.descriptors;for(uint32_t i=0;i<std::min(u.count,256u);i++)emit(c,v[i],u.type==descriptor_type::shader_resource_view?"PUSH_SRV":"PUSH_UAV",param*4096+u.binding+i);
 }
-static void on_tables(command_list*c,shader_stage,pipeline_layout layout,uint32_t first,uint32_t n,const descriptor_table*t,uint32_t,const uint32_t*){
+static void on_tables(command_list*c,shader_stage stage,pipeline_layout layout,uint32_t first,uint32_t n,const descriptor_table*t,uint32_t,const uint32_t*){
  if(!dx(c->get_device()))return;std::lock_guard<std::mutex> l(mx);if(!active())return;
- for(uint32_t i=0;i<n;i++){uint64_t p=states[c].pipe;uint64_t key=p^(t[i].handle*0x517cc1b727220a95ull)^(uint64_t(first+i)<<32);if(seen.insert(key).second&&lines++<20000)fprintf(logfile,"TABLE frame=%u pipe=%llx layout=%llx param=%u table=%llx\n",frame,(unsigned long long)p,(unsigned long long)layout.handle,first+i,(unsigned long long)t[i].handle);}
+ for(uint32_t i=0;i<n;i++){auto &st=states[c];if(unsigned(stage)&unsigned(shader_stage::compute))st.compute_tables[first+i]={layout.handle,t[i]};if(unsigned(stage)&unsigned(shader_stage::all_graphics))st.graphics_tables[first+i]={layout.handle,t[i]};uint64_t p=states[c].pipe;uint64_t key=p^(t[i].handle*0x517cc1b727220a95ull)^(uint64_t(first+i)<<32);if(seen.insert(key).second&&lines++<20000)fprintf(logfile,"TABLE frame=%u pipe=%llx layout=%llx param=%u table=%llx\n",frame,(unsigned long long)p,(unsigned long long)layout.handle,first+i,(unsigned long long)t[i].handle);}
 }
 static bool on_update(device*d,uint32_t n,const descriptor_table_update*u){
  if(!dx(d))return false;std::lock_guard<std::mutex> l(mx);if(!active())return false;
- for(uint32_t j=0;j<n;j++){auto&a=u[j];if(!a.descriptors||(a.type!=descriptor_type::shader_resource_view&&a.type!=descriptor_type::unordered_access_view))continue;
- auto*v=(const resource_view*)a.descriptors;for(uint32_t i=0;i<std::min(a.count,256u);i++){auto it=views.find(v[i].handle);if(it==views.end())continue;uint64_t key=a.table.handle^(it->second.res*0x94d049bb133111ebull)^(uint64_t(a.binding+i)<<32);if(seen.insert(key).second&&lines++<20000)fprintf(logfile,"UPDATE table=%llx binding=%u type=%u view=%llx res=%llx\n",(unsigned long long)a.table.handle,a.binding+i,(unsigned)a.type,(unsigned long long)v[i].handle,(unsigned long long)it->second.res);}}
- return false;
+ for(unsigned j=0;j<n;j++){auto&a=u[j];if(!a.descriptors)continue;
+ descriptor_heap heap={0};uint32_t offset=0;if(!location(d,a.table,a.binding,heap,offset))continue;
+ auto &map=heaps[heap.handle];bool tex=a.type==descriptor_type::shader_resource_view||a.type==descriptor_type::unordered_access_view;
+ for(unsigned i=0;i<a.count;i++){map.erase(offset+i);if(!tex)continue;auto v=((const resource_view*)a.descriptors)[i];auto it=views.find(v.handle);if(it!=views.end())map[offset+i]={it->second.res,it->second.fmt,unsigned(a.type)};}
+ }return false;
 }
-static bool on_copy(device*d,uint32_t n,const descriptor_table_copy*a){if(!dx(d))return false;std::lock_guard<std::mutex> l(mx);if(!active()||copies>=128)return false;for(uint32_t i=0;i<n&&copies<128;i++){auto&v=a[i];auto key=v.source_table.handle^(v.dest_table.handle*0x2545f4914f6cdd1dull)^(uint64_t(v.dest_binding)<<32)^v.source_binding;if(seen.insert(key).second&&copies++<128)fprintf(logfile,"COPY src=%llx:%u dst=%llx:%u count=%u\n",(unsigned long long)v.source_table.handle,v.source_binding,(unsigned long long)v.dest_table.handle,v.dest_binding,v.count);}return false;}
+static bool on_copy(device*d,uint32_t n,const descriptor_table_copy*a){
+ if(!dx(d))return false;std::lock_guard<std::mutex> l(mx);if(!active())return false;
+ for(unsigned j=0;j<n;j++){auto &v=a[j];descriptor_heap sh={0},dh={0};uint32_t so=0,doo=0;if(!location(d,v.source_table,v.source_binding,sh,so)||!location(d,v.dest_table,v.dest_binding,dh,doo))continue;
+ auto &src=heaps[sh.handle];std::vector<Entry> tmp;tmp.reserve(v.count);for(unsigned i=0;i<v.count;i++){auto it=src.find(so+i);tmp.push_back(it==src.end()?Entry{}:it->second);}
+ auto &dst=heaps[dh.handle];for(unsigned i=0;i<v.count;i++){dst.erase(doo+i);if(tmp[i].res)dst[doo+i]=tmp[i];}
+ }return false;
+}
+static void capture(command_list*c,bool compute){
+ if(!dx(c->get_device()))return;std::lock_guard<std::mutex> l(mx);if(!active()||frame<120||focus_lines>=8000)return;
+ auto si=states.find(c);if(si==states.end())return;auto &st=si->second;auto p=compute?st.compute:st.pipe;if(!p)return;
+ struct Hit{Entry e;unsigned param,slot;};std::vector<Hit> hits;bool found=false;
+ auto &tables=compute?st.compute_tables:st.graphics_tables;
+ for(auto &t:tables){auto li=layouts.find(t.second.layout);if(li==layouts.end())continue;for(auto &r:li->second){if(r.param!=t.first)continue;descriptor_heap heap={0};uint32_t offset=0;if(!location(c->get_device(),t.second.table,r.binding,heap,offset))continue;auto hi=heaps.find(heap.handle);if(hi==heaps.end())continue;
+ for(unsigned j=0;j<r.count;j++){auto it=hi->second.find(offset+j);if(it==hi->second.end()||!textures.count(it->second.res))continue;auto e=it->second;if(e.type!=r.type)continue;found|=candidate(e.fmt);hits.push_back({e,r.param,r.binding+j});}}}
+ if(!compute)for(unsigned i=0;i<st.rt.size();i++){auto it=views.find(st.rt[i].handle);if(it==views.end()||!textures.count(it->second.res))continue;found|=candidate(it->second.fmt);hits.push_back({{it->second.res,it->second.fmt,99},999,i});}
+ if(!found)return;
+ for(auto &h:hits){auto t=textures.find(h.e.res);uint64_t key=p^(h.e.res*0x9e3779b97f4a7c15ull)^(uint64_t(h.param)<<40)^(uint64_t(h.slot)<<24)^(uint64_t(h.e.type)<<8);if(!focus_seen.insert(key).second)continue;
+ if(focus_lines++>=8000)break;fprintf(logfile,"FOCUS frame=%u pipe=%llx stage=%s param=%u slot=%u type=%u res=%llx %ux%u fmt=%u candidate=%u\n",frame,(unsigned long long)p,compute?"CS":"PS",h.param,h.slot,h.e.type,(unsigned long long)h.e.res,t->second.w,t->second.h,h.e.fmt,unsigned(candidate(h.e.fmt)));}
+ auto it=bytecodes.find(p);if(it!=bytecodes.end())for(auto &x:it->second){if(focus_dumped.size()>=512||!focus_dumped.insert(x.first).second)continue;wchar_t name[96];swprintf(name,96,L"\\FOCUS_%016llx.cso",(unsigned long long)x.first);FILE*f=_wfopen((dir+name).c_str(),L"wb");if(f){fwrite(x.second.data(),1,x.second.size(),f);fclose(f);fprintf(logfile,"FOCUS_SHADER pipe=%llx hash=%016llx\n",(unsigned long long)p,(unsigned long long)x.first);}}
+}
+static bool draw(command_list*c,uint32_t,uint32_t,uint32_t,uint32_t){capture(c,false);return false;}
+static bool indexed(command_list*c,uint32_t,uint32_t,uint32_t,int32_t,uint32_t){capture(c,false);return false;}
+static bool dispatch(command_list*c,uint32_t,uint32_t,uint32_t){capture(c,true);return false;}
 static void present(effect_runtime*){std::lock_guard<std::mutex> l(mx);++frame;if(logfile&&frame%120==0){fprintf(logfile,"FRAME %u textures=%zu views=%zu shaders=%u binding_events=%u copies=%u resource_events=%u view_events=%u pipeline_events=%u\n",frame,textures.size(),views.size(),dumps,lines,copies,resource_lines,view_lines,pipeline_lines);fflush(logfile);}}
 BOOL APIENTRY DllMain(HMODULE m,DWORD reason,LPVOID){
  if(reason==DLL_PROCESS_ATTACH){if(!reshade::register_addon(m))return FALSE;
  wchar_t path[MAX_PATH];DWORD n=GetModuleFileNameW(m,path,MAX_PATH);if(n&&n<MAX_PATH){std::wstring p(path,n);p.resize(p.find_last_of(L'.'));logfile=_wfopen((p+L".log").c_str(),L"w");dir=p+L"-shaders";CreateDirectoryW(dir.c_str(),nullptr);}
- if(logfile){fprintf(logfile,"Legion DX12 Probe v0.2\n");fflush(logfile);}
+ if(logfile){fprintf(logfile,"Legion DX12 Probe v0.3 focused\n");fflush(logfile);}
  using reshade::addon_event;
  reshade::register_event<addon_event::init_resource>(on_resource);
  reshade::register_event<addon_event::destroy_resource>(on_destroy_resource);
  reshade::register_event<addon_event::init_resource_view>(on_view);
  reshade::register_event<addon_event::destroy_resource_view>(on_destroy_view);
  reshade::register_event<addon_event::init_pipeline>(on_pipeline);
+ reshade::register_event<addon_event::destroy_pipeline>(on_destroy_pipe);
+ reshade::register_event<addon_event::init_pipeline_layout>(on_layout);
+ reshade::register_event<addon_event::destroy_pipeline_layout>(on_destroy_layout);
+ reshade::register_event<addon_event::reset_command_list>(on_destroy_list);
+ reshade::register_event<addon_event::draw>(draw);
+ reshade::register_event<addon_event::draw_indexed>(indexed);
+ reshade::register_event<addon_event::dispatch>(dispatch);
  reshade::register_event<addon_event::bind_pipeline>(on_bind);
  reshade::register_event<addon_event::destroy_command_list>(on_destroy_list);
  reshade::register_event<addon_event::bind_render_targets_and_depth_stencil>(on_rt);

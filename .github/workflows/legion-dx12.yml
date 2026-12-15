@@ -13,6 +13,6 @@ jobs:
       - run: cmake --build build-legion --config Release
       - uses: actions/upload-artifact@v4
         with:
-          name: WDLegion-DX12-Probe-v0.2
+          name: WDLegion-DX12-Probe-v0.3-focused
           path: build-legion/Release/*.addon64
           if-no-files-found: error
