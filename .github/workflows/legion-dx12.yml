@@ -1,0 +1,18 @@
+name: Legion DX12 Probe
+on:
+  push:
+    paths: ['legion-dx12/**', '.github/workflows/legion-dx12.yml']
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - run: git clone --depth 1 --branch v6.8.0 https://github.com/crosire/reshade.git legion-dx12/deps/reshade
+      - run: cmake -S legion-dx12 -B build-legion -A x64
+      - run: cmake --build build-legion --config Release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WDLegion-DX12-Probe
+          path: build-legion/Release/*.addon64
+          if-no-files-found: error
