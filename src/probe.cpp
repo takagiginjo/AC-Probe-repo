@@ -93,7 +93,11 @@ static void open_log(HMODULE module)
 //----------------------------------------------------------------------------
 // Shaders
 
-static const char *KEYWORDS[] = {"motion", "velocity", "temporal", "txaa", "taa", "reproj", "jitter", "history", "mfaa"};
+static const char *KEYWORDS[] = {"motion", "velocity", "temporal", "txaa", "taa", "reproj", "jitter", "history", "mfaa"
+#ifdef LEGION_PROBE
+, "dlss", "ngx", "upscale", "reactive", "tonemap", "bloom"
+#endif
+};
 
 struct shader_info
 {
@@ -521,6 +525,10 @@ static void log_survey()
 
 static bool is_velocity_format(DXGI_FORMAT f)
 {
+    
+#ifdef LEGION_PROBE
+    if (f == DXGI_FORMAT_R32G32_FLOAT || f == DXGI_FORMAT_R16G16B16A16_FLOAT || f == DXGI_FORMAT_R10G10B10A2_UNORM || f == DXGI_FORMAT_R16G16B16A16_UNORM) return true;
+#endif
     return f == DXGI_FORMAT_R16G16_UNORM || f == DXGI_FORMAT_R16G16_FLOAT || f == DXGI_FORMAT_R16G16_SNORM ||
            f == DXGI_FORMAT_R16G16_TYPELESS;
 }
@@ -530,7 +538,11 @@ static bool is_velocity_format(DXGI_FORMAT f)
 // texture (what a velocity buffer is) is logged in full and saved.
 static void check_by_binding(ID3D11DeviceContext *ctx, void *shader, bool compute)
 {
+    #ifdef LEGION_PROBE
+    if (g_frame < 30 || g_frame >= 7200 || g_velocity_logged >= 60)
+#else
     if (g_frame < 30 || g_frame >= 600 || g_velocity_logged >= 60)
+#endif
         return;
     unsigned &n = g_checked[shader];
     if (n >= 3)

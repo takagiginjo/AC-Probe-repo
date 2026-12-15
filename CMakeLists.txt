@@ -40,3 +40,6 @@ add_probe(probe_ac3 "00-AC3Remastered-Probe" "AC3 Remastered")
 add_probe(probe_ff7r "00-FF7Remake-Probe" "FF7 Remake")
 add_probe(probe_ff7rebirth "00-FF7Rebirth-Probe" "FF7 Rebirth")
 
+
+add_probe(probe_legion "00-WDLegion-Probe" "Watch Dogs Legion")
+target_compile_definitions(probe_legion PRIVATE LEGION_PROBE=1)
