@@ -30,6 +30,8 @@ static std::unordered_map<uint64_t,std::vector<std::pair<uint64_t,std::vector<un
 static std::unordered_set<uint64_t> focus_seen,focus_dumped;
 static size_t stored_bytes=0;
 static unsigned focus_lines=0;
+static unsigned post_lines=0;
+static std::unordered_set<uint64_t> post_seen,post_dumped;
 static bool candidate(unsigned f){return f>=33&&f<=38 || f==16||f==15||f==17||f==18;}
 static bool location(device*d,descriptor_table t,unsigned binding,descriptor_heap &heap,uint32_t &offset){if(!t.handle)return false;d->get_descriptor_heap_offset(t,binding,0,&heap,&offset);return heap.handle!=0;}
 
@@ -112,27 +114,32 @@ static bool on_copy(device*d,uint32_t n,const descriptor_table_copy*a){
  auto &dst=heaps[dh.handle];for(unsigned i=0;i<v.count;i++){dst.erase(doo+i);if(tmp[i].res)dst[doo+i]=tmp[i];}
  }return false;
 }
-static void capture(command_list*c,bool compute){
- if(!dx(c->get_device()))return;std::lock_guard<std::mutex> l(mx);if(!active()||frame<120||focus_lines>=8000)return;
+static void capture(command_list*c,bool compute,bool fullscreen=false){
+ if(!dx(c->get_device()))return;std::lock_guard<std::mutex> l(mx);if(!active()||frame<120||(focus_lines>=8000&&post_lines>=6000))return;
  auto si=states.find(c);if(si==states.end())return;auto &st=si->second;auto p=compute?st.compute:st.pipe;if(!p)return;
  struct Hit{Entry e;unsigned param,slot;};std::vector<Hit> hits;bool found=false;
  auto &tables=compute?st.compute_tables:st.graphics_tables;
  for(auto &t:tables){auto li=layouts.find(t.second.layout);if(li==layouts.end())continue;for(auto &r:li->second){if(r.param!=t.first)continue;descriptor_heap heap={0};uint32_t offset=0;if(!location(c->get_device(),t.second.table,r.binding,heap,offset))continue;auto hi=heaps.find(heap.handle);if(hi==heaps.end())continue;
  for(unsigned j=0;j<r.count;j++){auto it=hi->second.find(offset+j);if(it==hi->second.end()||!textures.count(it->second.res))continue;auto e=it->second;if(e.type!=r.type)continue;found|=candidate(e.fmt);hits.push_back({e,r.param,r.binding+j});}}}
  if(!compute)for(unsigned i=0;i<st.rt.size();i++){auto it=views.find(st.rt[i].handle);if(it==views.end()||!textures.count(it->second.res))continue;found|=candidate(it->second.fmt);hits.push_back({{it->second.res,it->second.fmt,99},999,i});}
- if(!found)return;
+ bool hdr=false,output=false; for(auto &h:hits){auto t=textures.find(h.e.res);if(t==textures.end())continue;auto f=h.e.fmt;bool color=f==10||f==26||f==28||f==29||f==87||f==91;hdr|=(f==10||f==26||f==54);output|=color&&(h.e.type==3||h.e.type==99);}
+ if((compute||fullscreen)&&hdr&&output&&post_lines<6000&&post_seen.insert(p).second){
+  for(auto &h:hits){if(post_lines>=6000)break;auto t=textures.find(h.e.res);if(t==textures.end())continue;++post_lines;fprintf(logfile,"POST frame=%u pipe=%llx stage=%s param=%u slot=%u type=%u res=%llx %ux%u fmt=%u\\n",frame,(unsigned long long)p,compute?"CS":"PS",h.param,h.slot,h.e.type,(unsigned long long)h.e.res,t->second.w,t->second.h,h.e.fmt);}
+  auto it=bytecodes.find(p);if(it!=bytecodes.end())for(auto &x:it->second){if(post_dumped.size()>=512||!post_dumped.insert(x.first).second)continue;wchar_t name[96];swprintf(name,96,L"\\\\POST_%016llx.cso",(unsigned long long)x.first);FILE*f=_wfopen((dir+name).c_str(),L"wb");if(f){fwrite(x.second.data(),1,x.second.size(),f);fclose(f);fprintf(logfile,"POST_SHADER pipe=%llx hash=%016llx\\n",(unsigned long long)p,(unsigned long long)x.first);}}
+ }
+ if(!found||focus_lines>=8000)return;
  for(auto &h:hits){auto t=textures.find(h.e.res);uint64_t key=p^(h.e.res*0x9e3779b97f4a7c15ull)^(uint64_t(h.param)<<40)^(uint64_t(h.slot)<<24)^(uint64_t(h.e.type)<<8);if(!focus_seen.insert(key).second)continue;
  if(focus_lines++>=8000)break;fprintf(logfile,"FOCUS frame=%u pipe=%llx stage=%s param=%u slot=%u type=%u res=%llx %ux%u fmt=%u candidate=%u\n",frame,(unsigned long long)p,compute?"CS":"PS",h.param,h.slot,h.e.type,(unsigned long long)h.e.res,t->second.w,t->second.h,h.e.fmt,unsigned(candidate(h.e.fmt)));}
  auto it=bytecodes.find(p);if(it!=bytecodes.end())for(auto &x:it->second){if(focus_dumped.size()>=512||!focus_dumped.insert(x.first).second)continue;wchar_t name[96];swprintf(name,96,L"\\FOCUS_%016llx.cso",(unsigned long long)x.first);FILE*f=_wfopen((dir+name).c_str(),L"wb");if(f){fwrite(x.second.data(),1,x.second.size(),f);fclose(f);fprintf(logfile,"FOCUS_SHADER pipe=%llx hash=%016llx\n",(unsigned long long)p,(unsigned long long)x.first);}}
 }
-static bool draw(command_list*c,uint32_t,uint32_t,uint32_t,uint32_t){capture(c,false);return false;}
-static bool indexed(command_list*c,uint32_t,uint32_t,uint32_t,int32_t,uint32_t){capture(c,false);return false;}
+static bool draw(command_list*c,uint32_t vertices,uint32_t instances,uint32_t,uint32_t){capture(c,false,instances==1&&(vertices==3||vertices==4||vertices==6));return false;}
+static bool indexed(command_list*c,uint32_t indices,uint32_t instances,uint32_t,int32_t,uint32_t){capture(c,false,instances==1&&indices==6);return false;}
 static bool dispatch(command_list*c,uint32_t,uint32_t,uint32_t){capture(c,true);return false;}
 static void present(effect_runtime*){std::lock_guard<std::mutex> l(mx);++frame;if(logfile&&frame%120==0){fprintf(logfile,"FRAME %u textures=%zu views=%zu shaders=%u binding_events=%u copies=%u resource_events=%u view_events=%u pipeline_events=%u\n",frame,textures.size(),views.size(),dumps,lines,copies,resource_lines,view_lines,pipeline_lines);fflush(logfile);}}
 BOOL APIENTRY DllMain(HMODULE m,DWORD reason,LPVOID){
  if(reason==DLL_PROCESS_ATTACH){if(!reshade::register_addon(m))return FALSE;
  wchar_t path[MAX_PATH];DWORD n=GetModuleFileNameW(m,path,MAX_PATH);if(n&&n<MAX_PATH){std::wstring p(path,n);p.resize(p.find_last_of(L'.'));logfile=_wfopen((p+L".log").c_str(),L"w");dir=p+L"-shaders";CreateDirectoryW(dir.c_str(),nullptr);}
- if(logfile){fprintf(logfile,"Legion DX12 Probe v0.3 focused\n");fflush(logfile);}
+ if(logfile){fprintf(logfile,"Legion DX12 Probe v0.4 lighting and post\n");fflush(logfile);}
  using reshade::addon_event;
  reshade::register_event<addon_event::init_resource>(on_resource);
  reshade::register_event<addon_event::destroy_resource>(on_destroy_resource);
