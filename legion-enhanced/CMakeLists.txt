@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.20)
+project(LegionEnhanced LANGUAGES CXX)
+add_library(LegionEnhanced SHARED lab.cpp)
+target_compile_features(LegionEnhanced PRIVATE cxx_std_17)
+target_include_directories(LegionEnhanced PRIVATE deps/reshade/include)
+target_compile_definitions(LegionEnhanced PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
+target_link_libraries(LegionEnhanced PRIVATE user32)
+set_target_properties(LegionEnhanced PROPERTIES OUTPUT_NAME "WDLegion-Enhanced" SUFFIX ".addon64")
