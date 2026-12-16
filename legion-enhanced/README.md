@@ -4,3 +4,6 @@ Ctrl+F6 or Capture atmosphere in the overlay records eight frames of unique full
 
 ## v0.4
 Ctrl+F6 adds tracked SRV/UAV/CBV descriptor metadata, depth target, small and 3D texture metadata. Captures are sampled unique pass signatures, not a complete GPU trace. CBV ranges are metadata only, no buffer or texture readback. Tracking may increase CPU overhead.
+
+## v0.5 experimental velocity readback
+Ctrl+F7 or Dump velocity captures a fresh, same-graphics-queue scene-sized RG16 velocity candidate only when a tracked submitted barrier reports a shader-readable state. Writes raw tightly packed RG16, info and false-color PPM preview. One-shot GPU synchronization may stall. No motion blur is applied; state tracking and encoding are experimental. If skipped, send log. Ctrl+F6 remains unchanged.

@@ -10,6 +10,8 @@
 #include <vector>
 #include <string>
 #include <algorithm>
+#include <cmath>
+#include <cstring>
 using namespace reshade::api;
 extern "C" __declspec(dllexport) const char *NAME="Legion Enhanced Graphics Lab";
 extern "C" __declspec(dllexport) const char *DESCRIPTION="DX12 pass isolation and velocity resource diagnostics.";
@@ -59,16 +61,24 @@ static std::unordered_map<command_list*,State> lists;
 static std::unordered_map<uint64_t,resource_desc> textures;
 static std::unordered_map<uint64_t,resource> views;
 static std::unordered_set<uint64_t> velocity,seen;
+struct MotionState{resource_usage state=resource_usage::undefined;command_queue* queue=nullptr;unsigned submitted=0;};
+static std::unordered_map<command_list*,std::unordered_map<uint64_t,resource_usage>> recorded_barriers;
+static std::unordered_map<uint64_t,MotionState> submitted_states;
+static std::unordered_map<uint64_t,unsigned> motion_seen,motion_format;
+static bool dump_requested=false;
+static unsigned dump_serial=0;
+static std::string dump_status="Idle";
+static thread_local bool own_copy=false;
 static bool dx(device*d){return d->get_api()==device_api::d3d12;}
 static uint64_t hash(const void*p,size_t n){uint64_t h=14695981039346656037ull;auto b=(const unsigned char*)p;while(n--){h^=*b++;h*=1099511628211ull;}return h;}
 static void init_res(device*d,const resource_desc&r,const subresource_data*,resource_usage,resource h){if(!dx(d))return;std::lock_guard<std::mutex>l(mx);if(r.type==resource_type::buffer){buffers[h.handle]=r.buffer.size;return;}if(r.type==resource_type::texture_1d||r.type==resource_type::texture_2d||r.type==resource_type::texture_3d)textures[h.handle]=r;}
-static void destroy_res(device*d,resource r){if(!dx(d))return;std::lock_guard<std::mutex>l(mx);textures.erase(r.handle);buffers.erase(r.handle);velocity.erase(r.handle);usage.erase(r.handle);if(velocity_resource.handle==r.handle){velocity_srv={0};velocity_resource={0};}}
+static void destroy_res(device*d,resource r){if(!dx(d))return;std::lock_guard<std::mutex>l(mx);textures.erase(r.handle);buffers.erase(r.handle);velocity.erase(r.handle);usage.erase(r.handle);submitted_states.erase(r.handle);motion_seen.erase(r.handle);motion_format.erase(r.handle);if(velocity_resource.handle==r.handle){velocity_srv={0};velocity_resource={0};}}
 static void init_view(device*d,resource r,resource_usage kind,const resource_view_desc&desc,resource_view h){if(!dx(d))return;std::lock_guard<std::mutex>l(mx);views.erase(h.handle);view_formats.erase(h.handle);if(textures.count(r.handle)||buffers.count(r.handle)){views[h.handle]=r;view_formats[h.handle]=unsigned(desc.format);}}
 static void destroy_view(device*d,resource_view v){if(!dx(d))return;std::lock_guard<std::mutex>l(mx);views.erase(v.handle);view_formats.erase(v.handle);}
 static void init_pipe(device*d,pipeline_layout,uint32_t n,const pipeline_subobject*s,pipeline p){if(!dx(d))return;Pipe q{};for(unsigned i=0;i<n;i++){if(!s[i].data||!s[i].count)continue;bool ps=s[i].type==pipeline_subobject_type::pixel_shader,cs=s[i].type==pipeline_subobject_type::compute_shader;if(!ps&&!cs)continue;auto&a=*(const shader_desc*)s[i].data;if(!a.code||!a.code_size)continue;auto h=hash(a.code,a.code_size);{std::lock_guard<std::mutex>l(mx);if(!bytecode.count(h)&&a.code_size<=4*1024*1024&&cached_bytes+a.code_size<=256*1024*1024){auto b=(const unsigned char*)a.code;bytecode[h].assign(b,b+a.code_size);cached_bytes+=a.code_size;}}if(ps)q.ps=h;else q.cs=h;}std::lock_guard<std::mutex>l(mx);pipes[p.handle]=q;}
 static void destroy_pipe(device*d,pipeline p){if(!dx(d))return;std::lock_guard<std::mutex>l(mx);pipes.erase(p.handle);}
 static void bind(command_list*c,pipeline_stage stage,pipeline p){if(!dx(c->get_device()))return;std::lock_guard<std::mutex>l(mx);auto&s=lists[c];auto i=pipes.find(p.handle);Pipe q=i==pipes.end()?Pipe{}:i->second;if(unsigned(stage)&unsigned(pipeline_stage::pixel_shader))s.ps=q.ps;if(unsigned(stage)&unsigned(pipeline_stage::compute_shader))s.cs=q.cs;}
-static void reset(command_list*c){std::lock_guard<std::mutex>l(mx);lists.erase(c);}
+static void reset(command_list*c){std::lock_guard<std::mutex>l(mx);lists.erase(c);recorded_barriers.erase(c);}
 static void rt(command_list*c,uint32_t n,const resource_view*v,resource_view depth){if(!dx(c->get_device()))return;std::lock_guard<std::mutex>l(mx);auto&s=lists[c];s.rt.clear();s.depth=depth;if(v&&n)s.rt.assign(v,v+n);}
 
 static bool tracked(descriptor_type t){return t==descriptor_type::shader_resource_view||t==descriptor_type::unordered_access_view||t==descriptor_type::constant_buffer;}
@@ -119,7 +129,7 @@ static bool pass(command_list*c,bool compute,bool full){if(!dx(c->get_device()))
  emit_bindings(c,s,compute);
  if(capture_shaders.insert(h).second){auto b=bytecode.find(h);if(b!=bytecode.end()){wchar_t name[64];swprintf(name,64,L"%s_%016llx.cso",compute?L"CS":L"PS",(unsigned long long)h);FILE*f=_wfopen((capture_dir+L"\\"+name).c_str(),L"wb");if(f){fwrite(b->second.data(),1,b->second.size(),f);fclose(f);}else fprintf(capture_file," BYTECODE_WRITE_FAILED\n");}else fprintf(capture_file," BYTECODE_NOT_CACHED\n");}
  }}
- if(!compute&&s.rt.size()>=5){auto v=views.find(s.rt[4].handle);if(v!=views.end()){auto t=textures.find(v->second.handle);if(t!=textures.end()){auto &r=t->second;if(r.texture.format==format::r16g16_typeless||r.texture.format==format::r16g16_float){last_velocity_frame=frame;if(velocity.insert(v->second.handle).second&&logfile)fprintf(logfile,"VELOCITY frame=%u res=%llx %ux%u shader=%016llx\n",frame,(unsigned long long)v->second.handle,r.texture.width,r.texture.height,(unsigned long long)h);}}}}
+ if(!compute&&s.rt.size()>=5){auto v=views.find(s.rt[4].handle);if(v!=views.end()){auto t=textures.find(v->second.handle);if(t!=textures.end()){auto &r=t->second;if(r.texture.format==format::r16g16_typeless||r.texture.format==format::r16g16_float){last_velocity_frame=frame;motion_seen[v->second.handle]=frame;auto vf=view_formats.find(s.rt[4].handle);if(vf!=view_formats.end())motion_format[v->second.handle]=vf->second;if(velocity.insert(v->second.handle).second&&logfile)fprintf(logfile,"VELOCITY frame=%u res=%llx %ux%u shader=%016llx\n",frame,(unsigned long long)v->second.handle,r.texture.width,r.texture.height,(unsigned long long)h);}}}}
  if(full&&!compute&&trace<3000&&logfile){for(auto r:s.rt){auto v=views.find(r.handle);if(v==views.end())continue;auto t=textures.find(v->second.handle);if(t==textures.end())continue;auto key=h^(v->second.handle*0x9e3779b97f4a7c15ull);if(seen.insert(key).second){++trace;fprintf(logfile,"FULLSCREEN frame=%u shader=%016llx res=%llx %ux%u fmt=%u\n",frame,(unsigned long long)h,(unsigned long long)v->second.handle,t->second.texture.width,t->second.texture.height,unsigned(t->second.texture.format));}}}
  // Explicit opt-in, only exact known shader hashes, only direct fullscreen draws or dispatches.
  for(unsigned k=1;k<6;k++)if(h==targets[k]&&(compute||full))++matches[k];
@@ -128,10 +138,58 @@ static bool pass(command_list*c,bool compute,bool full){if(!dx(c->get_device()))
 static bool draw(command_list*c,uint32_t n,uint32_t inst,uint32_t,uint32_t){return pass(c,false,inst==1&&(n==3||n==4||n==6));}
 static bool indexed(command_list*c,uint32_t n,uint32_t inst,uint32_t,int32_t,uint32_t){return pass(c,false,inst==1&&n==6);}
 static bool dispatch(command_list*c,uint32_t,uint32_t,uint32_t){return pass(c,true,true);}
-static void barrier(command_list*c,uint32_t n,const resource*r,const resource_usage*old,const resource_usage*next){if(!dx(c->get_device()))return;std::lock_guard<std::mutex>l(mx);if(!logfile||trace>=3000||!old||!next)return;for(unsigned i=0;i<n;i++){if(!velocity.count(r[i].handle))continue;usage[r[i].handle]=next[i];uint64_t k=r[i].handle^(uint64_t(unsigned(old[i]))<<32)^uint64_t(unsigned(next[i]));if(seen.insert(k).second){++trace;fprintf(logfile,"VELOCITY_BARRIER frame=%u res=%llx old=%x new=%x\n",frame,(unsigned long long)r[i].handle,unsigned(old[i]),unsigned(next[i]));}}}
+static void barrier(command_list*c,uint32_t n,const resource*r,const resource_usage*old,const resource_usage*next){if(!dx(c->get_device()))return;std::lock_guard<std::mutex>l(mx);if(own_copy||!old||!next)return;for(unsigned i=0;i<n;i++){if(!velocity.count(r[i].handle))continue;recorded_barriers[c][r[i].handle]=next[i];usage[r[i].handle]=next[i];if(!logfile||trace>=3000)continue;uint64_t k=r[i].handle^(uint64_t(unsigned(old[i]))<<32)^uint64_t(unsigned(next[i]));if(seen.insert(k).second){++trace;fprintf(logfile,"VELOCITY_BARRIER frame=%u res=%llx old=%x new=%x\n",frame,(unsigned long long)r[i].handle,unsigned(old[i]),unsigned(next[i]));}}}
+
+static void executed(command_queue*q,command_list*c){
+ if(own_copy||!dx(c->get_device()))return;std::lock_guard<std::mutex>l(mx);
+ auto it=recorded_barriers.find(c);if(it==recorded_barriers.end())return;
+ for(auto&p:it->second)if(velocity.count(p.first))submitted_states[p.first]={p.second,q,frame};
+}
+static float half_float(uint16_t h){unsigned exp=(h>>10)&31,m=h&1023;float x=exp==0?std::ldexp(float(m),-24):exp==31?0.f:std::ldexp(float(1024+m),int(exp)-25);return h&32768?-x:x;}
+static void dump_velocity(effect_runtime*rt){
+ auto*q=rt->get_command_queue();if(!q)return;auto*d=q->get_device();if(!dx(d))return;
+ resource src={0};resource_usage state=resource_usage::undefined;unsigned width=0,height=0,fmt=0,viewfmt=0,serial=0;
+ {
+ std::lock_guard<std::mutex>l(mx);if(!dump_requested)return;dump_requested=false;armed=false;dump_status="Selecting fresh velocity candidate";
+ uint64_t best=0;for(auto h:velocity){auto t=textures.find(h);auto a=submitted_states.find(h);auto m=motion_seen.find(h);
+ if(t==textures.end()||a==submitted_states.end()||m==motion_seen.end()||a->second.queue!=q||frame-m->second>2||frame-a->second.submitted>2)continue;
+ auto&r=t->second;auto st=a->second.state;
+ if(r.type!=resource_type::texture_2d||r.texture.samples!=1||r.texture.depth_or_layers!=1||r.texture.levels!=1||r.texture.width<640||r.texture.width>4096||r.texture.height<360||r.texture.width<=r.texture.height||r.texture.height>2160)continue;
+ if(st!=resource_usage::shader_resource&&st!=resource_usage::shader_resource_pixel&&st!=resource_usage::shader_resource_non_pixel&&st!=resource_usage::copy_source)continue;
+ if(r.texture.format!=format::r16g16_typeless&&r.texture.format!=format::r16g16_float)continue;
+ uint64_t area=uint64_t(r.texture.width)*r.texture.height;if(area<=best)continue;best=area;src={h};state=st;width=r.texture.width;height=r.texture.height;fmt=unsigned(r.texture.format);auto v=motion_format.find(h);viewfmt=v==motion_format.end()?0:v->second;
+ }
+ if(!src.handle){dump_status="Skipped: no fresh same-queue shader-readable scene velocity";if(logfile){fprintf(logfile,"VELOCITY DUMP SKIPPED frame=%u\n",frame);fflush(logfile);}return;}serial=++dump_serial;dump_status="Reading velocity (one-time GPU stall)";
+ }
+ auto status=[](const char*t){std::lock_guard<std::mutex>l(mx);dump_status=t;if(logfile){fprintf(logfile,"VELOCITY DUMP %s\n",t);fflush(logfile);}};
+ auto*c=q->get_immediate_command_list();if(!c){status("No graphics immediate list");return;}
+ const unsigned pitch=(width*4+255)&~255u;const uint64_t bytes=uint64_t(pitch)*height;resource dst={0};
+ own_copy=true;
+ if(!d->create_resource(resource_desc(bytes,memory_heap::readback,resource_usage::copy_dest),nullptr,resource_usage::copy_dest,&dst)){own_copy=false;status("Readback allocation failed");return;}
+ if(state!=resource_usage::copy_source){auto copy=resource_usage::copy_source;c->barrier(1,&src,&state,&copy);}
+ c->copy_texture_to_buffer(src,0,nullptr,dst,0,pitch/4,height);
+ if(state!=resource_usage::copy_source){auto copy=resource_usage::copy_source;c->barrier(1,&src,&copy,&state);}
+ q->flush_immediate_command_list();q->wait_idle();
+ void*ptr=nullptr;bool mapped=d->map_buffer_region(dst,0,bytes,map_access::read_only,&ptr);
+ if(!mapped||!ptr){d->destroy_resource(dst);own_copy=false;status("Readback map failed");return;}
+ wchar_t exe[32768]={};DWORD n=GetModuleFileNameW(nullptr,exe,32768);std::wstring path;if(n&&n<32768){path.assign(exe,n);auto pos=path.find_last_of(L"\\/");if(pos!=std::wstring::npos)path.resize(pos+1);else path.clear();}
+ wchar_t name[100];swprintf(name,100,L"Legion-Velocity-%llu-%u",(unsigned long long)GetTickCount64(),serial);path+=name;CreateDirectoryW(path.c_str(),nullptr);
+ FILE*raw=_wfopen((path+L"\\velocity.rg16").c_str(),L"wb");
+ FILE*meta=_wfopen((path+L"\\info.txt").c_str(),L"w");
+ FILE*img=_wfopen((path+L"\\velocity-preview.ppm").c_str(),L"wb");
+ if(meta){fprintf(meta,"width=%u height=%u resource_format=%u RTV_format=%u raw_row_bytes=%u source=%llx state=%x\nPreview assumes half floats unless RTV format is UNORM or SNORM; encoding unverified. Red/green signed velocity, blue magnitude, gain 8.\n",width,height,fmt,viewfmt,width*4,(unsigned long long)src.handle,unsigned(state));fclose(meta);}
+ if(img)fprintf(img,"P6\n%u %u\n255\n",width,height);
+ auto*data=static_cast<const unsigned char*>(ptr);
+ auto decode=[&](uint16_t v){if(viewfmt==35)return float(v)/65535.f*2.f-1.f;if(viewfmt==37)return (std::max)(-1.f,float(int16_t(v))/32767.f);return half_float(v);};
+ auto byte=[](float v){return (unsigned char)((std::max)(0.f,(std::min)(255.f,v)));};
+ for(unsigned y=0;y<height;y++){auto*row=data+uint64_t(y)*pitch;if(raw)fwrite(row,1,width*4,raw);if(img)for(unsigned x=0;x<width;x++){uint16_t v[2];memcpy(v,row+x*4,4);float a=decode(v[0]),b=decode(v[1]);unsigned char rgb[]={byte(128+1024*a),byte(128+1024*b),byte(2048*std::sqrt(a*a+b*b))};fwrite(rgb,1,3,img);}}
+ if(raw)fclose(raw);if(img)fclose(img);
+ d->unmap_buffer_region(dst);d->destroy_resource(dst);own_copy=false;status(raw&&img&&meta?"Saved velocity raw + PPM preview":"Output incomplete: file open failed");
+}
+
 static void overlay(effect_runtime*){
  std::lock_guard<std::mutex>l(mx);
- ImGui::TextUnformatted("Legion Enhanced v0.4 | DX12 Resource Probe");
+ ImGui::TextUnformatted("Legion Enhanced v0.5 | Velocity Readback");
  if(ImGui::Button("Capture atmosphere (Ctrl+F6)"))capture_requested=true;
  ImGui::Text("Capture: %s | passes %u | error %u",capturing?"recording":(capture_requested?"queued":"idle"),capture_count,capture_error);
  ImGui::TextDisabled("Output next to game executable; 8 frames; shader and binding metadata.");
@@ -144,11 +202,13 @@ static void overlay(effect_runtime*){
  ImGui::Text("Velocity targets: %zu | last seen frame: %u",velocity.size(),last_velocity_frame);
  for(auto h:velocity){auto t=textures.find(h);if(t==textures.end())continue;auto u=usage.find(h);
  ImGui::Text("%llx | %ux%u | state %x",(unsigned long long)h,t->second.texture.width,t->second.texture.height,u==usage.end()?0:unsigned(u->second));}
- ImGui::TextWrapped("Velocity metadata only. Pixel visualization requires a synchronized capture.");
+ if(ImGui::Button("Dump velocity (Ctrl+F7)"))dump_requested=true;
+ ImGui::TextWrapped("%s",dump_status.c_str());
+ ImGui::TextDisabled("One-shot readback; may briefly stall. No blur applied.");
  ImGui::TextWrapped("Shader suppression can corrupt rendering. Disable before continuing gameplay.");
 }
-static void present(effect_runtime*){std::lock_guard<std::mutex>l(mx);++frame;static bool prev_capture=false;bool capture_key=(GetAsyncKeyState(VK_CONTROL)&0x8000)&&(GetAsyncKeyState(VK_F6)&0x8000);if(capture_key&&!prev_capture)capture_requested=true;prev_capture=capture_key;if(capturing&&frame-capture_start>=8)finish_capture();if(capture_requested&&!capturing)begin_capture();if(armed){if(++armed_frames>=60){armed=false;armed_frames=0;if(logfile)fprintf(logfile,"AUTO_DISARM after 60 frames\n");}}else armed_frames=0;static bool prev1=false,prev2=false;bool k1=(GetAsyncKeyState(VK_F9)&0x8000)!=0,k2=(GetAsyncKeyState(VK_F10)&0x8000)!=0;if(k1&&!prev1){armed=false;mode=(mode+1)%6;if(logfile)fprintf(logfile,"SELECT %u %s (disarmed)\n",mode,names[mode]);}if(k2&&!prev2){armed=mode!=0&&!armed;if(logfile)fprintf(logfile,"ARM %u %s\n",unsigned(armed),names[mode]);}prev1=k1;prev2=k2;if(logfile&&frame%120==0){fprintf(logfile,"FRAME %u mode=%u armed=%u skipped=%u velocity=%zu trace=%u\n",frame,mode,unsigned(armed),skipped,velocity.size(),trace);fflush(logfile);}}
-BOOL APIENTRY DllMain(HMODULE m,DWORD reason,LPVOID){if(reason==DLL_PROCESS_ATTACH){if(!reshade::register_addon(m))return FALSE;wchar_t path[MAX_PATH];DWORD n=GetModuleFileNameW(m,path,MAX_PATH);if(n&&n<MAX_PATH){std::wstring p(path,n);p.resize(p.find_last_of(L'.'));logfile=_wfopen((p+L".log").c_str(),L"w");}if(logfile){fprintf(logfile,"Legion Enhanced v0.4 Resource Probe | Ctrl+F6 capture, F9 select, F10 toggle\n");fflush(logfile);}using reshade::addon_event;
+static void present(effect_runtime*runtime){ {std::lock_guard<std::mutex>l(mx);static bool prev_dump=false;bool key=(GetAsyncKeyState(VK_CONTROL)&0x8000)&&(GetAsyncKeyState(VK_F7)&0x8000);if(key&&!prev_dump)dump_requested=true;prev_dump=key;}dump_velocity(runtime);std::lock_guard<std::mutex>l(mx);++frame;static bool prev_capture=false;bool capture_key=(GetAsyncKeyState(VK_CONTROL)&0x8000)&&(GetAsyncKeyState(VK_F6)&0x8000);if(capture_key&&!prev_capture)capture_requested=true;prev_capture=capture_key;if(capturing&&frame-capture_start>=8)finish_capture();if(capture_requested&&!capturing)begin_capture();if(armed){if(++armed_frames>=60){armed=false;armed_frames=0;if(logfile)fprintf(logfile,"AUTO_DISARM after 60 frames\n");}}else armed_frames=0;static bool prev1=false,prev2=false;bool k1=(GetAsyncKeyState(VK_F9)&0x8000)!=0,k2=(GetAsyncKeyState(VK_F10)&0x8000)!=0;if(k1&&!prev1){armed=false;mode=(mode+1)%6;if(logfile)fprintf(logfile,"SELECT %u %s (disarmed)\n",mode,names[mode]);}if(k2&&!prev2){armed=mode!=0&&!armed;if(logfile)fprintf(logfile,"ARM %u %s\n",unsigned(armed),names[mode]);}prev1=k1;prev2=k2;if(logfile&&frame%120==0){fprintf(logfile,"FRAME %u mode=%u armed=%u skipped=%u velocity=%zu trace=%u\n",frame,mode,unsigned(armed),skipped,velocity.size(),trace);fflush(logfile);}}
+BOOL APIENTRY DllMain(HMODULE m,DWORD reason,LPVOID){if(reason==DLL_PROCESS_ATTACH){if(!reshade::register_addon(m))return FALSE;wchar_t path[MAX_PATH];DWORD n=GetModuleFileNameW(m,path,MAX_PATH);if(n&&n<MAX_PATH){std::wstring p(path,n);p.resize(p.find_last_of(L'.'));logfile=_wfopen((p+L".log").c_str(),L"w");}if(logfile){fprintf(logfile,"Legion Enhanced v0.5 Velocity Readback | Ctrl+F6 capture, F9 select, F10 toggle\n");fflush(logfile);}using reshade::addon_event;
 reshade::register_event<addon_event::init_resource>(init_res);
 reshade::register_event<addon_event::destroy_resource>(destroy_res);
 reshade::register_event<addon_event::init_resource_view>(init_view);
@@ -169,6 +229,7 @@ reshade::register_event<addon_event::draw>(draw);
 reshade::register_event<addon_event::draw_indexed>(indexed);
 reshade::register_event<addon_event::dispatch>(dispatch);
 reshade::register_event<addon_event::barrier>(barrier);
+reshade::register_event<addon_event::execute_command_list>(executed);
 reshade::register_event<addon_event::reshade_present>(present);
 reshade::register_overlay("Legion Enhanced",overlay);
 }else if(reason==DLL_PROCESS_DETACH){reshade::unregister_overlay("Legion Enhanced",overlay);reshade::unregister_addon(m);if(capture_file)fclose(capture_file);if(logfile)fclose(logfile);}return TRUE;}

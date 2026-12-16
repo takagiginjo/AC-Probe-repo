@@ -14,7 +14,7 @@ jobs:
       - run: cmake --build build-lab --config Release
       - uses: actions/upload-artifact@v4
         with:
-          name: WDLegion-Enhanced-v0.4-ResourceProbe
+          name: WDLegion-Enhanced-v0.5-VelocityReadback
           path: |
             build-lab/Release/*.addon64
             legion-enhanced/README.md
