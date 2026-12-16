@@ -69,7 +69,7 @@ static void execute(command_queue*q,command_list*c){if(internal||!isdx(c->get_de
 
 struct GraphicsSettings{
  float enabled_mb=0,samples=16,shutter=.5f,scale=.1f;
- float flip=0,maxpx=24,rejection=.5f,debug=0;
+ float flip=0,maxpx=24,rejection=.25f,debug=0;
  float bloom=0,threshold=.75f,radius=6,ca=0;
  float vignette=0,exposure=0,contrast=1,saturation=1;
  float temperature=0,velocity_ready=0,width=1920,height=1080;
@@ -92,15 +92,48 @@ float4 VS(uint id:SV_VertexID):SV_Position{
 }
 float3 color(float2 uv){int2 p=int2(saturate(uv)*float2(width,height));p=clamp(p,int2(0,0),int2(width-1,height-1));return Scene.Load(int3(p,0)).rgb;}
 float2 motion(float2 uv){uint w,h;Velocity.GetDimensions(w,h);int2 p=clamp(int2(saturate(uv)*float2(w,h)),int2(0,0),int2(w-1,h-1));float2 v=Velocity.Load(int3(p,0));return float2(v.x,v.y*(flip>.5?-1:1));}
+float2 displacement(float2 v,float2 px){float2 d=v*scale*shutter;return d*min(1,maxpx/max(length(d/px),.001));}
+float3 spectral(float2 uv,float2 off){float3 c=color(uv);if(ca>0){c.r=color(uv+off).r;c.b=color(uv-off).b;}return c;}
 float4 PS(float4 pos:SV_Position):SV_Target{
- float2 uv=pos.xy/float2(width,height),px=1/float2(width,height);float3 col=color(uv);
+ float2 uv=pos.xy/float2(width,height),px=1/float2(width,height);
+ float2 radial=uv-.5;
+ // CA is applied inside each accepted motion sample, never added from the sharp scene afterwards.
+ float2 off=radial*px*ca*2;
+ float3 col=spectral(uv,off);
  if(velocity_ready>.5&&(mb>.5||debug>.5)){
  float2 v=motion(uv);if(debug>.5)return float4(saturate(float3(.5+v*4,length(v)*8)),1);
- float2 delta=v*scale*shutter;float len=length(delta/px);delta*=min(1,maxpx/max(len,.001));
- if(len>.35){int n=samples>20?24:16;float3 sum=col;float weight=1;[loop]for(int i=0;i<n;i++){float2 p=saturate(uv+delta*((i+.5)/n-.5));float w=lerp(1,exp(-length(motion(p)-v)*32),rejection);sum+=color(p)*w;weight+=w;}col=sum/weight;}
+ float2 delta=displacement(v,px);
+ float len=length(delta/px);
+ if(len>.35){
+ int n=samples>20?24:16;float3 sum=col;float weight=1;
+ [loop]for(int i=0;i<n;i++){
+ float2 p=saturate(uv+delta*((i+.5)/n-.5));
+ float2 sd=displacement(motion(p),px);
+ float mismatch=length((sd-delta)/px);
+ // Compare actual capped screen-space motion, not raw engine-specific vector magnitude.
+ // Smooth bounded rejection avoids the hard stationary silhouette ring.
+ float tolerance=max(2.0,len*.30);
+ float gate=1-smoothstep(tolerance,tolerance*3+1,mismatch);
+ float w=lerp(1,gate,saturate(rejection));
+ sum+=spectral(p,off)*w;weight+=w;
  }
- if(bloom>0){float3 glow=0;[unroll]for(int j=0;j<8;j++){float a=6.2831853*j/8;float2 o=float2(cos(a),sin(a))*px*radius;glow+=max(color(uv+o)-threshold,0);}col+=glow*bloom/8;}
- float2 radial=uv-.5;if(ca>0){float2 off=radial*px*ca*2;col.r+=color(uv+off).r-color(uv).r;col.b+=color(uv-off).b-color(uv).b;}
+ col=sum/weight;
+ }
+ }
+ if(bloom>0){
+ // Soft knee on luminance/peak brightness; keep chroma and include bright source pixels.
+ float3 glow=0;float cutoff=threshold*.65;float knee=max(.08,cutoff*.5);
+ [unroll]for(int j=0;j<8;j++){
+ float a=6.2831853*j/8;
+ float2 o=float2(cos(a),sin(a))*px*radius;
+ float3 c=max(color(uv+o),0);
+ float peak=max(c.r,max(c.g,c.b));
+ float soft=saturate((peak-cutoff+knee)/(2*knee));
+ float contribution=max(peak-cutoff,soft*soft*knee)/max(peak,.001);
+ glow+=c*saturate(contribution);
+ }
+ col+=glow*(bloom*.25);
+ }
  col*=exp2(exposure);col=(col-.5)*contrast+.5;float lum=dot(col,float3(.2126,.7152,.0722));col=lerp(lum.xxx,col,saturation);col*=float3(1+temperature*.12,1,1-temperature*.12);col*=1-vignette*smoothstep(.25,.7,length(radial));return float4(hdr>.5?max(col,0):saturate(col),Scene.Load(int3(int2(pos.xy),0)).a);
 }
 )HLSL";
@@ -177,14 +210,14 @@ static bool draw(command_list*c,uint32_t n,uint32_t inst,uint32_t first,uint32_t
  restore(c,saved);internal=false;{std::lock_guard<std::mutex>l(mx);++applied;if(motion.handle)++mb_hits;native_status=motion.handle?"Scene graphics + velocity":"Scene graphics (velocity not available)";}return true;
 }
 static void present(effect_runtime*r){if(!isdx(r->get_device()))return;std::lock_guard<std::mutex>l(mx);graphics_queue=r->get_command_queue();++frame;if(legion_log&&frame%120==0){fprintf(legion_log,"FRAME %u enabled=%u hits=%u applied=%u blocked=%u velocity=%u status=%s\n",frame,unsigned(enabled.load()),hits,applied,blocked,mb_hits,native_status);fflush(legion_log);}}
-static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::TextUnformatted("Legion Enhanced v0.11.1 | Native Graphics");
+static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::TextUnformatted("Legion Enhanced v0.11.2 | Native Graphics");
  bool e=enabled.load();if(ImGui::Checkbox("Enable pre-HUD graphics",&e))enabled=e;
  ImGui::TextWrapped("%s",native_status);ImGui::Text("Matched %u | applied %u | blocked %u | velocity %u",hits,applied,blocked,mb_hits);
  if(ImGui::Button("Reset graphics"))settings=GraphicsSettings{};
  auto toggle=[](const char*name,float&v){bool b=v>.5;if(ImGui::Checkbox(name,&b))v=b?1.f:0.f;};
  toggle("Vector motion blur",settings.enabled_mb);int q=settings.samples>20?1:0;if(ImGui::Combo("Quality",&q,"Performance (16)\0Quality (24)\0"))settings.samples=q?24.f:16.f;
  ImGui::SliderFloat("Shutter speed",&settings.shutter,0,1);ImGui::SliderFloat("Vector scale",&settings.scale,0,2);ImGui::SliderFloat("Maximum pixels",&settings.maxpx,1,64);ImGui::SliderFloat("Velocity rejection",&settings.rejection,0,1);toggle("Flip Y",settings.flip);toggle("Velocity debug",settings.debug);
- ImGui::Separator();ImGui::SliderFloat("Soft bloom",&settings.bloom,0,1);ImGui::SliderFloat("Bloom threshold",&settings.threshold,0,1);ImGui::SliderFloat("Bloom radius",&settings.radius,1,20);ImGui::SliderFloat("Chromatic aberration",&settings.ca,0,3);ImGui::SliderFloat("Vignette",&settings.vignette,0,1);
+ ImGui::Separator();ImGui::SliderFloat("Soft bloom",&settings.bloom,0,2);ImGui::SliderFloat("Bloom threshold",&settings.threshold,0,1);ImGui::SliderFloat("Bloom radius",&settings.radius,1,20);ImGui::SliderFloat("Chromatic aberration",&settings.ca,0,3);ImGui::SliderFloat("Vignette",&settings.vignette,0,1);
  ImGui::SliderFloat("Exposure",&settings.exposure,-1,1);ImGui::SliderFloat("Contrast",&settings.contrast,.5,1.5);ImGui::SliderFloat("Saturation",&settings.saturation,0,2);ImGui::SliderFloat("Temperature",&settings.temperature,-1,1);
  ImGui::TextDisabled("No external FX; no capture hooks; 1080p scene-only experiment.");
 }
