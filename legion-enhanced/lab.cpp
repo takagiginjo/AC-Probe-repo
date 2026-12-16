@@ -73,6 +73,7 @@ struct GraphicsSettings{
  float bloom=0,threshold=.75f,radius=6,ca=0;
  float vignette=0,exposure=0,contrast=1,saturation=1;
  float temperature=0,velocity_ready=0,width=1920,height=1080;
+ float hdr=0,pad0=0,pad1=0,pad2=0;
 };
 static GraphicsSettings settings;
 static const char* shader_source=R"HLSL(
@@ -82,6 +83,7 @@ cbuffer Settings:register(b0){
  float bloom,threshold,radius,ca;
  float vignette,exposure,contrast,saturation;
  float temperature,velocity_ready,width,height;
+ float hdr,pad0,pad1,pad2;
 };
 Texture2D<float4> Scene:register(t0);
 Texture2D<float2> Velocity:register(t1);
@@ -99,7 +101,7 @@ float4 PS(float4 pos:SV_Position):SV_Target{
  }
  if(bloom>0){float3 glow=0;[unroll]for(int j=0;j<8;j++){float a=6.2831853*j/8;float2 o=float2(cos(a),sin(a))*px*radius;glow+=max(color(uv+o)-threshold,0);}col+=glow*bloom/8;}
  float2 radial=uv-.5;if(ca>0){float2 off=radial*px*ca*2;col.r+=color(uv+off).r-color(uv).r;col.b+=color(uv-off).b-color(uv).b;}
- col*=exp2(exposure);col=(col-.5)*contrast+.5;float lum=dot(col,float3(.2126,.7152,.0722));col=lerp(lum.xxx,col,saturation);col*=float3(1+temperature*.12,1,1-temperature*.12);col*=1-vignette*smoothstep(.25,.7,length(radial));return float4(saturate(col),1);
+ col*=exp2(exposure);col=(col-.5)*contrast+.5;float lum=dot(col,float3(.2126,.7152,.0722));col=lerp(lum.xxx,col,saturation);col*=float3(1+temperature*.12,1,1-temperature*.12);col*=1-vignette*smoothstep(.25,.7,length(radial));return float4(hdr>.5?max(col,0):saturate(col),Scene.Load(int3(int2(pos.xy),0)).a);
 }
 )HLSL";
 struct Native{device*d=nullptr;pipeline_layout layout={0};pipeline pipe={0};resource copy={0};resource_view srv={0};format fmt=format::unknown;bool failed=false;};
@@ -107,7 +109,7 @@ static std::unordered_map<uint64_t,Native> native_targets;
 static const char* native_status="Waiting for scene";
 static bool create_native(Native&x,device*d,format fmt,const resource_desc&desc){
  x.d=d;x.fmt=fmt;
- constant_range cr{};cr.count=20;cr.visibility=shader_stage::pixel;
+ constant_range cr{};cr.count=24;cr.visibility=shader_stage::pixel;
  descriptor_range dr{};dr.count=2;dr.type=descriptor_type::shader_resource_view;dr.visibility=shader_stage::pixel;
  pipeline_layout_param params[]={pipeline_layout_param(cr),pipeline_layout_param(dr)};
  if(!d->create_pipeline_layout(2,params,&x.layout))return false;
@@ -145,8 +147,12 @@ static bool draw(command_list*c,uint32_t n,uint32_t inst,uint32_t first,uint32_t
  if(!s.target||s.rt.size()!=1||s.ds.handle)return false;auto v=views.find(s.rt[0].handle);if(v==views.end())return false;auto t=textures.find(v->second.handle);if(t==textures.end())return false;auto&d=t->second.desc;
  if(d.texture.width!=1920||d.texture.height!=1080||d.texture.samples!=1||d.texture.levels!=1||d.texture.depth_or_layers!=1)return false;++hits;
  if(s.inside||s.unsupported||last_frame==frame||s.vp.empty()||s.scissors.empty()||s.tables.empty()){++blocked;native_status="Blocked: state restoration guard";return false;}
- cfg=settings;target=v->second;desc=d;fmt=c->get_device()->get_resource_view_desc(s.rt[0]).format;
- if(fmt!=format::b8g8r8a8_unorm&&fmt!=format::r8g8b8a8_unorm&&fmt!=format::r10g10b10a2_unorm&&fmt!=format::r16g16b16a16_float){++blocked;native_status="Blocked: unexpected RTV format";return false;}
+ cfg=settings;target=v->second;desc=d;auto rawfmt=c->get_device()->get_resource_view_desc(s.rt[0]).format;
+ fmt=rawfmt==format::unknown?format_to_default_typed(d.texture.format):rawfmt;
+ static unsigned last_raw=~0u,last_res=~0u;
+ if(last_raw!=unsigned(rawfmt)||last_res!=unsigned(d.texture.format)){last_raw=unsigned(rawfmt);last_res=unsigned(d.texture.format);if(legion_log){fprintf(legion_log,"SCENE_FORMAT view=%u resource=%u resolved=%u usage=%x\n",last_raw,last_res,unsigned(fmt),unsigned(d.usage));fflush(legion_log);}}
+ if(fmt!=format::b8g8r8a8_unorm&&fmt!=format::r8g8b8a8_unorm&&fmt!=format::r10g10b10a2_unorm&&fmt!=format::r16g16b16a16_float&&fmt!=format::r11g11b10_float&&fmt!=format::r8g8b8a8_unorm_srgb&&fmt!=format::b8g8r8a8_unorm_srgb&&fmt!=format::b8g8r8x8_unorm&&fmt!=format::b8g8r8x8_unorm_srgb&&fmt!=format::r16g16b16a16_unorm&&fmt!=format::r32g32b32a32_float){++blocked;native_status="Blocked: unsupported color format (see SCENE_FORMAT in log)";return false;}
+ if(format_to_typeless(fmt)!=format_to_typeless(d.texture.format)){++blocked;native_status="Blocked: incompatible view/resource formats";return false;}
  if(cfg.enabled_mb>.5||cfg.debug>.5){uint64_t best=0;bool tie=false;auto pi=pending.find(c);
  for(auto&m:motion_seen){if(frame-m.second>1)continue;auto x=textures.find(m.first);if(x==textures.end()||!x->second.srv.handle)continue;
  bool readable=false;if(pi!=pending.end()){auto z=pi->second.find(m.first);if(z!=pi->second.end())readable=z->second==resource_usage::shader_resource;else{auto a=submitted.find(m.first);readable=a!=submitted.end()&&a->second.q==graphics_queue&&frame-a->second.frame<=1&&a->second.state==resource_usage::shader_resource;}}else{auto a=submitted.find(m.first);readable=a!=submitted.end()&&a->second.q==graphics_queue&&frame-a->second.frame<=1&&a->second.state==resource_usage::shader_resource;}
@@ -165,13 +171,13 @@ static bool draw(command_list*c,uint32_t n,uint32_t inst,uint32_t first,uint32_t
  c->bind_pipeline(pipeline_stage::all_graphics,x.pipe);
  c->bind_render_targets_and_depth_stencil(1,saved.rt.data(),{0});
  viewport vp{};vp.width=1920;vp.height=1080;vp.max_depth=1;rect sc{0,0,1920,1080};c->bind_viewports(0,1,&vp);c->bind_scissor_rects(0,1,&sc);c->bind_pipeline_state(dynamic_state::primitive_topology,uint32_t(primitive_topology::triangle_list));
- cfg.velocity_ready=motion.handle?1.f:0.f;resource_view srvs[]={x.srv,motion.handle?motion:x.srv};
+ cfg.hdr=(fmt==format::r11g11b10_float||fmt==format::r16g16b16a16_float||fmt==format::r32g32b32a32_float)?1.f:0.f;cfg.velocity_ready=motion.handle?1.f:0.f;resource_view srvs[]={x.srv,motion.handle?motion:x.srv};
  descriptor_table_update update{};update.count=2;update.type=descriptor_type::shader_resource_view;update.descriptors=srvs;
- c->push_descriptors(shader_stage::pixel,x.layout,1,update);c->push_constants(shader_stage::pixel,x.layout,0,0,20,&cfg);c->draw(3,1,0,0);
+ c->push_descriptors(shader_stage::pixel,x.layout,1,update);c->push_constants(shader_stage::pixel,x.layout,0,0,24,&cfg);c->draw(3,1,0,0);
  restore(c,saved);internal=false;{std::lock_guard<std::mutex>l(mx);++applied;if(motion.handle)++mb_hits;native_status=motion.handle?"Scene graphics + velocity":"Scene graphics (velocity not available)";}return true;
 }
 static void present(effect_runtime*r){if(!isdx(r->get_device()))return;std::lock_guard<std::mutex>l(mx);graphics_queue=r->get_command_queue();++frame;if(legion_log&&frame%120==0){fprintf(legion_log,"FRAME %u enabled=%u hits=%u applied=%u blocked=%u velocity=%u status=%s\n",frame,unsigned(enabled.load()),hits,applied,blocked,mb_hits,native_status);fflush(legion_log);}}
-static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::TextUnformatted("Legion Enhanced v0.11 | Native Graphics");
+static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::TextUnformatted("Legion Enhanced v0.11.1 | Native Graphics");
  bool e=enabled.load();if(ImGui::Checkbox("Enable pre-HUD graphics",&e))enabled=e;
  ImGui::TextWrapped("%s",native_status);ImGui::Text("Matched %u | applied %u | blocked %u | velocity %u",hits,applied,blocked,mb_hits);
  if(ImGui::Button("Reset graphics"))settings=GraphicsSettings{};
@@ -182,7 +188,7 @@ static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::Tex
  ImGui::SliderFloat("Exposure",&settings.exposure,-1,1);ImGui::SliderFloat("Contrast",&settings.contrast,.5,1.5);ImGui::SliderFloat("Saturation",&settings.saturation,0,2);ImGui::SliderFloat("Temperature",&settings.temperature,-1,1);
  ImGui::TextDisabled("No external FX; no capture hooks; 1080p scene-only experiment.");
 }
-BOOL APIENTRY DllMain(HMODULE m,DWORD reason,LPVOID){if(reason==DLL_PROCESS_ATTACH){if(!reshade::register_addon(m))return FALSE;wchar_t p[MAX_PATH];DWORD n=GetModuleFileNameW(m,p,MAX_PATH);if(n&&n<MAX_PATH){std::wstring path(p,n);path.resize(path.find_last_of(L'.'));legion_log=_wfopen((path+L".log").c_str(),L"w");}if(legion_log){fprintf(legion_log,"Legion Enhanced v0.11 native graphics; capture removed\n");fflush(legion_log);}
+BOOL APIENTRY DllMain(HMODULE m,DWORD reason,LPVOID){if(reason==DLL_PROCESS_ATTACH){if(!reshade::register_addon(m))return FALSE;wchar_t p[MAX_PATH];DWORD n=GetModuleFileNameW(m,p,MAX_PATH);if(n&&n<MAX_PATH){std::wstring path(p,n);path.resize(path.find_last_of(L'.'));legion_log=_wfopen((path+L".log").c_str(),L"w");}if(legion_log){fprintf(legion_log,"Legion Enhanced v0.11.1 native graphics; capture removed\n");fflush(legion_log);}
 using reshade::addon_event;
 #define REG(e,f) reshade::register_event<addon_event::e>(f)
 REG(init_resource,init_res);REG(destroy_resource,destroy_res);REG(init_resource_view,init_view);REG(destroy_resource_view,destroy_view);REG(init_pipeline,init_pipe);REG(destroy_pipeline,destroy_pipe);REG(reset_command_list,reset);REG(destroy_command_list,reset);REG(bind_pipeline,bind);REG(bind_render_targets_and_depth_stencil,rt);REG(begin_render_pass,begin);REG(end_render_pass,end);REG(bind_viewports,vp);REG(bind_scissor_rects,sc);REG(bind_pipeline_states,dyn);REG(bind_descriptor_tables,tables);REG(push_descriptors,push);REG(push_constants,constants);REG(bind_vertex_buffers,vb);REG(bind_index_buffer,ib);REG(barrier,barriers);REG(execute_command_list,execute);REG(draw,draw);REG(reshade_present,present);
