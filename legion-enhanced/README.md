@@ -16,3 +16,6 @@ Remove/disable LegionGraphics.fx from v0.6. Ctrl+F8 or overlay button records th
 
 ## v0.8 HUD isolation
 At 1920x1080 only: Ctrl+F9 tests shader 21a3a0d9f4563834 (direct four-vertex fullscreen draw); Ctrl+F10 tests 9ee9db43c534ff61 (direct indexed draw). Both require one render target, no depth attachment, and one instance. Ctrl+F11 stops. Tests expire at 180 frames or five seconds, whichever comes first. Overlay shows cumulative match/skip counts. Keep old LegionGraphics.fx disabled. Compare each test separately in gameplay and send screenshots plus addon log. No pre-HUD injection or custom effects yet. Suppression may cause black/stale frames, and already recorded commands cannot be restored retroactively.
+
+## v0.9 scene boundary marker
+Ctrl+F12 toggles a five-second diagnostic: replay candidate A's exact four-vertex draw then clear its bound 1080p single-sample color target to neutral gray. No shader state changes, no final-frame fallback. Skips if inside a tracked native render pass. This is a solid marker, not desaturation. If HUD remains colored over gray, report screenshot/log. Existing diagnostic shortcuts retained. No custom graphics yet.
