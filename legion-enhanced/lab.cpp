@@ -14,7 +14,7 @@ using namespace reshade::api;
 extern "C" __declspec(dllexport) const char *NAME="Legion Enhanced";
 extern "C" __declspec(dllexport) const char *DESCRIPTION="Scene-only graphics experiment";
 static std::mutex mx;
-static FILE* logf=nullptr;
+static FILE* legion_log=nullptr;
 static std::atomic<bool> enabled{false};
 static thread_local bool internal=false;
 static unsigned frame=0,hits=0,applied=0,blocked=0,mb_hits=0,last_frame=~0u;
@@ -101,12 +101,12 @@ static bool draw(command_list*c,uint32_t n,uint32_t inst,uint32_t first,uint32_t
 static void reload(effect_runtime*r){if(!isdx(r->get_device()))return;auto t=r->find_technique("LegionGraphics.fx","LegionGraphicsLab");auto u=r->find_uniform_variable("LegionGraphics.fx","VelocityReady");if(t.handle&&r->get_technique_state(t))r->set_technique_state(t,false);std::lock_guard<std::mutex>l(mx);runtime=r;technique=t;ready_var=u;initialized=t.handle&&u.handle;}
 static void destroy_runtime(effect_runtime*r){std::lock_guard<std::mutex>l(mx);if(runtime==r){runtime=nullptr;initialized=false;technique={0};ready_var={0};enabled=false;}}
 static bool prevent_final(effect_runtime*r,effect_technique t,bool value){std::lock_guard<std::mutex>l(mx);return value&&r==runtime&&t.handle==technique.handle;}
-static void present(effect_runtime*r){if(!isdx(r->get_device()))return;bool needs=false;{std::lock_guard<std::mutex>l(mx);needs=runtime!=r||!initialized;}if(needs)reload(r);std::lock_guard<std::mutex>l(mx);++frame;if(logf&&frame%120==0){fprintf(logf,"FRAME %u enabled=%u hits=%u applied=%u blocked=%u velocity=%u\n",frame,unsigned(enabled.load()),hits,applied,blocked,mb_hits);fflush(logf);}}
+static void present(effect_runtime*r){if(!isdx(r->get_device()))return;bool needs=false;{std::lock_guard<std::mutex>l(mx);needs=runtime!=r||!initialized;}if(needs)reload(r);std::lock_guard<std::mutex>l(mx);++frame;if(legion_log&&frame%120==0){fprintf(legion_log,"FRAME %u enabled=%u hits=%u applied=%u blocked=%u velocity=%u\n",frame,unsigned(enabled.load()),hits,applied,blocked,mb_hits);fflush(legion_log);}}
 static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::TextUnformatted("Legion Enhanced v0.10 | Scene-only experiment");bool e=enabled.load();if(ImGui::Checkbox("Enable pre-HUD graphics",&e))enabled=e;ImGui::Text("Effect loaded: %s",initialized?"yes":"no");ImGui::Text("Matched %u | applied %u | blocked %u | velocity %u",hits,applied,blocked,mb_hits);ImGui::TextWrapped("Keep LegionGraphicsLab unchecked in Home; edit its uniforms there. No final-frame fallback. Ctrl+F6 removed.");}
-BOOL APIENTRY DllMain(HMODULE m,DWORD reason,LPVOID){if(reason==DLL_PROCESS_ATTACH){if(!reshade::register_addon(m))return FALSE;wchar_t p[MAX_PATH];DWORD n=GetModuleFileNameW(m,p,MAX_PATH);if(n&&n<MAX_PATH){std::wstring path(p,n);path.resize(path.find_last_of(L'.'));logf=_wfopen((path+L".log").c_str(),L"w");}if(logf){fprintf(logf,"Legion Enhanced v0.10 scene-only; capture removed\n");fflush(logf);}
+BOOL APIENTRY DllMain(HMODULE m,DWORD reason,LPVOID){if(reason==DLL_PROCESS_ATTACH){if(!reshade::register_addon(m))return FALSE;wchar_t p[MAX_PATH];DWORD n=GetModuleFileNameW(m,p,MAX_PATH);if(n&&n<MAX_PATH){std::wstring path(p,n);path.resize(path.find_last_of(L'.'));legion_log=_wfopen((path+L".log").c_str(),L"w");}if(legion_log){fprintf(legion_log,"Legion Enhanced v0.10 scene-only; capture removed\n");fflush(legion_log);}
 using reshade::addon_event;
 #define REG(e,f) reshade::register_event<addon_event::e>(f)
 REG(init_resource,init_res);REG(destroy_resource,destroy_res);REG(init_resource_view,init_view);REG(destroy_resource_view,destroy_view);REG(init_pipeline,init_pipe);REG(destroy_pipeline,destroy_pipe);REG(reset_command_list,reset);REG(destroy_command_list,reset);REG(bind_pipeline,bind);REG(bind_render_targets_and_depth_stencil,rt);REG(begin_render_pass,begin);REG(end_render_pass,end);REG(bind_viewports,vp);REG(bind_scissor_rects,sc);REG(bind_pipeline_states,dyn);REG(bind_descriptor_tables,tables);REG(push_descriptors,push);REG(push_constants,constants);REG(bind_vertex_buffers,vb);REG(bind_index_buffer,ib);REG(barrier,barriers);REG(execute_command_list,execute);REG(draw,draw);REG(reshade_reloaded_effects,reload);REG(destroy_effect_runtime,destroy_runtime);REG(reshade_set_technique_state,prevent_final);REG(reshade_present,present);
 #undef REG
 reshade::register_overlay("Legion Enhanced",overlay);
-}else if(reason==DLL_PROCESS_DETACH){reshade::unregister_overlay("Legion Enhanced",overlay);reshade::unregister_addon(m);if(logf)fclose(logf);}return TRUE;}
+}else if(reason==DLL_PROCESS_DETACH){reshade::unregister_overlay("Legion Enhanced",overlay);reshade::unregister_addon(m);if(legion_log)fclose(legion_log);}return TRUE;}
