@@ -54,6 +54,8 @@ struct State{uint64_t ps=0,cs=0;std::vector<resource_view> rt;resource_view dept
 static std::unordered_map<uint64_t,std::vector<Range>> layouts;
 static std::unordered_map<uint64_t,std::unordered_map<uint32_t,Entry>> heaps;
 static std::unordered_map<uint64_t,unsigned> view_formats;
+static std::unordered_map<uint64_t,resource_view> motion_srvs;
+static std::string live_status="Effect not bound";
 static std::unordered_map<uint64_t,uint64_t> buffers;
 static bool location(device*d,descriptor_table t,unsigned binding,descriptor_heap&heap,uint32_t&offset){if(!t.handle)return false;d->get_descriptor_heap_offset(t,binding,0,&heap,&offset);return heap.handle!=0;}
 static std::unordered_map<uint64_t,Pipe> pipes;
@@ -72,9 +74,9 @@ static thread_local bool own_copy=false;
 static bool dx(device*d){return d->get_api()==device_api::d3d12;}
 static uint64_t hash(const void*p,size_t n){uint64_t h=14695981039346656037ull;auto b=(const unsigned char*)p;while(n--){h^=*b++;h*=1099511628211ull;}return h;}
 static void init_res(device*d,const resource_desc&r,const subresource_data*,resource_usage,resource h){if(!dx(d))return;std::lock_guard<std::mutex>l(mx);if(r.type==resource_type::buffer){buffers[h.handle]=r.buffer.size;return;}if(r.type==resource_type::texture_1d||r.type==resource_type::texture_2d||r.type==resource_type::texture_3d)textures[h.handle]=r;}
-static void destroy_res(device*d,resource r){if(!dx(d))return;std::lock_guard<std::mutex>l(mx);textures.erase(r.handle);buffers.erase(r.handle);velocity.erase(r.handle);usage.erase(r.handle);submitted_states.erase(r.handle);motion_seen.erase(r.handle);motion_format.erase(r.handle);if(velocity_resource.handle==r.handle){velocity_srv={0};velocity_resource={0};}}
-static void init_view(device*d,resource r,resource_usage kind,const resource_view_desc&desc,resource_view h){if(!dx(d))return;std::lock_guard<std::mutex>l(mx);views.erase(h.handle);view_formats.erase(h.handle);if(textures.count(r.handle)||buffers.count(r.handle)){views[h.handle]=r;view_formats[h.handle]=unsigned(desc.format);}}
-static void destroy_view(device*d,resource_view v){if(!dx(d))return;std::lock_guard<std::mutex>l(mx);views.erase(v.handle);view_formats.erase(v.handle);}
+static void destroy_res(device*d,resource r){if(!dx(d))return;std::lock_guard<std::mutex>l(mx);textures.erase(r.handle);buffers.erase(r.handle);velocity.erase(r.handle);usage.erase(r.handle);submitted_states.erase(r.handle);motion_seen.erase(r.handle);motion_format.erase(r.handle);motion_srvs.erase(r.handle);if(velocity_resource.handle==r.handle){velocity_srv={0};velocity_resource={0};}}
+static void init_view(device*d,resource r,resource_usage kind,const resource_view_desc&desc,resource_view h){if(!dx(d))return;std::lock_guard<std::mutex>l(mx);views.erase(h.handle);view_formats.erase(h.handle);if(textures.count(r.handle)||buffers.count(r.handle)){views[h.handle]=r;view_formats[h.handle]=unsigned(desc.format);if(kind==resource_usage::shader_resource&&desc.format==format::r16g16_float)motion_srvs[r.handle]=h;}}
+static void destroy_view(device*d,resource_view v){if(!dx(d))return;std::lock_guard<std::mutex>l(mx);auto i=views.find(v.handle);if(i!=views.end()){auto m=motion_srvs.find(i->second.handle);if(m!=motion_srvs.end()&&m->second.handle==v.handle)motion_srvs.erase(m);}views.erase(v.handle);view_formats.erase(v.handle);}
 static void init_pipe(device*d,pipeline_layout,uint32_t n,const pipeline_subobject*s,pipeline p){if(!dx(d))return;Pipe q{};for(unsigned i=0;i<n;i++){if(!s[i].data||!s[i].count)continue;bool ps=s[i].type==pipeline_subobject_type::pixel_shader,cs=s[i].type==pipeline_subobject_type::compute_shader;if(!ps&&!cs)continue;auto&a=*(const shader_desc*)s[i].data;if(!a.code||!a.code_size)continue;auto h=hash(a.code,a.code_size);{std::lock_guard<std::mutex>l(mx);if(!bytecode.count(h)&&a.code_size<=4*1024*1024&&cached_bytes+a.code_size<=256*1024*1024){auto b=(const unsigned char*)a.code;bytecode[h].assign(b,b+a.code_size);cached_bytes+=a.code_size;}}if(ps)q.ps=h;else q.cs=h;}std::lock_guard<std::mutex>l(mx);pipes[p.handle]=q;}
 static void destroy_pipe(device*d,pipeline p){if(!dx(d))return;std::lock_guard<std::mutex>l(mx);pipes.erase(p.handle);}
 static void bind(command_list*c,pipeline_stage stage,pipeline p){if(!dx(c->get_device()))return;std::lock_guard<std::mutex>l(mx);auto&s=lists[c];auto i=pipes.find(p.handle);Pipe q=i==pipes.end()?Pipe{}:i->second;if(unsigned(stage)&unsigned(pipeline_stage::pixel_shader))s.ps=q.ps;if(unsigned(stage)&unsigned(pipeline_stage::compute_shader))s.cs=q.cs;}
@@ -187,9 +189,28 @@ static void dump_velocity(effect_runtime*rt){
  d->unmap_buffer_region(dst);d->destroy_resource(dst);own_copy=false;status(raw&&img&&meta?"Saved velocity raw + PPM preview":"Output incomplete: file open failed");
 }
 
+
+static void live_effect(effect_runtime*rt,command_list*,resource_view,resource_view){
+ auto*q=rt->get_command_queue();if(!q||!dx(q->get_device()))return;
+ auto u=rt->find_uniform_variable("LegionGraphics.fx","VelocityReady");
+ if(!u.handle)return;
+ resource_view srv={0};uint64_t best=0;
+ {std::lock_guard<std::mutex>l(mx);
+ for(auto h:velocity){auto t=textures.find(h);auto a=submitted_states.find(h);auto m=motion_seen.find(h);auto v=motion_srvs.find(h);
+ if(t==textures.end()||a==submitted_states.end()||m==motion_seen.end()||v==motion_srvs.end())continue;
+ if(a->second.queue!=q||a->second.state!=resource_usage::shader_resource||frame-m->second>2||frame-a->second.submitted>2)continue;
+ auto&r=t->second;if(r.type!=resource_type::texture_2d||r.texture.width<640||r.texture.height<360||r.texture.width<=r.texture.height||r.texture.samples!=1||r.texture.depth_or_layers!=1||r.texture.levels!=1)continue;
+ auto area=uint64_t(r.texture.width)*r.texture.height;if(area>best){best=area;srv=v->second;}}
+ live_status=srv.handle?"Native RG16 float SRV bound":"No safe full shader-readable velocity SRV; MB disabled";
+ }
+ bool ready=srv.handle!=0;rt->update_texture_bindings("LEGION_VELOCITY",srv,srv);rt->set_uniform_value_bool(u,&ready,1);
+}
+
 static void overlay(effect_runtime*){
  std::lock_guard<std::mutex>l(mx);
- ImGui::TextUnformatted("Legion Enhanced v0.5 | Velocity Readback");
+ ImGui::TextUnformatted("Legion Enhanced v0.6 | Graphics Experiment");
+ ImGui::TextWrapped("%s",live_status.c_str());
+ ImGui::TextDisabled("Enable LegionGraphicsLab in ReShade Home. Final-frame experiment, HUD affected.");
  if(ImGui::Button("Capture atmosphere (Ctrl+F6)"))capture_requested=true;
  ImGui::Text("Capture: %s | passes %u | error %u",capturing?"recording":(capture_requested?"queued":"idle"),capture_count,capture_error);
  ImGui::TextDisabled("Output next to game executable; 8 frames; shader and binding metadata.");
@@ -208,7 +229,7 @@ static void overlay(effect_runtime*){
  ImGui::TextWrapped("Shader suppression can corrupt rendering. Disable before continuing gameplay.");
 }
 static void present(effect_runtime*runtime){ {std::lock_guard<std::mutex>l(mx);static bool prev_dump=false;bool key=(GetAsyncKeyState(VK_CONTROL)&0x8000)&&(GetAsyncKeyState(VK_F7)&0x8000);if(key&&!prev_dump)dump_requested=true;prev_dump=key;}dump_velocity(runtime);std::lock_guard<std::mutex>l(mx);++frame;static bool prev_capture=false;bool capture_key=(GetAsyncKeyState(VK_CONTROL)&0x8000)&&(GetAsyncKeyState(VK_F6)&0x8000);if(capture_key&&!prev_capture)capture_requested=true;prev_capture=capture_key;if(capturing&&frame-capture_start>=8)finish_capture();if(capture_requested&&!capturing)begin_capture();if(armed){if(++armed_frames>=60){armed=false;armed_frames=0;if(logfile)fprintf(logfile,"AUTO_DISARM after 60 frames\n");}}else armed_frames=0;static bool prev1=false,prev2=false;bool k1=(GetAsyncKeyState(VK_F9)&0x8000)!=0,k2=(GetAsyncKeyState(VK_F10)&0x8000)!=0;if(k1&&!prev1){armed=false;mode=(mode+1)%6;if(logfile)fprintf(logfile,"SELECT %u %s (disarmed)\n",mode,names[mode]);}if(k2&&!prev2){armed=mode!=0&&!armed;if(logfile)fprintf(logfile,"ARM %u %s\n",unsigned(armed),names[mode]);}prev1=k1;prev2=k2;if(logfile&&frame%120==0){fprintf(logfile,"FRAME %u mode=%u armed=%u skipped=%u velocity=%zu trace=%u\n",frame,mode,unsigned(armed),skipped,velocity.size(),trace);fflush(logfile);}}
-BOOL APIENTRY DllMain(HMODULE m,DWORD reason,LPVOID){if(reason==DLL_PROCESS_ATTACH){if(!reshade::register_addon(m))return FALSE;wchar_t path[MAX_PATH];DWORD n=GetModuleFileNameW(m,path,MAX_PATH);if(n&&n<MAX_PATH){std::wstring p(path,n);p.resize(p.find_last_of(L'.'));logfile=_wfopen((p+L".log").c_str(),L"w");}if(logfile){fprintf(logfile,"Legion Enhanced v0.5 Velocity Readback | Ctrl+F6 capture, F9 select, F10 toggle\n");fflush(logfile);}using reshade::addon_event;
+BOOL APIENTRY DllMain(HMODULE m,DWORD reason,LPVOID){if(reason==DLL_PROCESS_ATTACH){if(!reshade::register_addon(m))return FALSE;wchar_t path[MAX_PATH];DWORD n=GetModuleFileNameW(m,path,MAX_PATH);if(n&&n<MAX_PATH){std::wstring p(path,n);p.resize(p.find_last_of(L'.'));logfile=_wfopen((p+L".log").c_str(),L"w");}if(logfile){fprintf(logfile,"Legion Enhanced v0.6 Graphics Experiment | Ctrl+F6 capture, F9 select, F10 toggle\n");fflush(logfile);}using reshade::addon_event;
 reshade::register_event<addon_event::init_resource>(init_res);
 reshade::register_event<addon_event::destroy_resource>(destroy_res);
 reshade::register_event<addon_event::init_resource_view>(init_view);
@@ -231,5 +252,6 @@ reshade::register_event<addon_event::dispatch>(dispatch);
 reshade::register_event<addon_event::barrier>(barrier);
 reshade::register_event<addon_event::execute_command_list>(executed);
 reshade::register_event<addon_event::reshade_present>(present);
+reshade::register_event<addon_event::reshade_begin_effects>(live_effect);
 reshade::register_overlay("Legion Enhanced",overlay);
 }else if(reason==DLL_PROCESS_DETACH){reshade::unregister_overlay("Legion Enhanced",overlay);reshade::unregister_addon(m);if(capture_file)fclose(capture_file);if(logfile)fclose(logfile);}return TRUE;}

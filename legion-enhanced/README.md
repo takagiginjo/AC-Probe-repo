@@ -7,3 +7,6 @@ Ctrl+F6 adds tracked SRV/UAV/CBV descriptor metadata, depth target, small and 3D
 
 ## v0.5 experimental velocity readback
 Ctrl+F7 or Dump velocity captures a fresh, same-graphics-queue scene-sized RG16 velocity candidate only when a tracked submitted barrier reports a shader-readable state. Writes raw tightly packed RG16, info and false-color PPM preview. One-shot GPU synchronization may stall. No motion blur is applied; state tracking and encoding are experimental. If skipped, send log. Ctrl+F6 remains unchanged.
+
+## v0.6 graphics experiment
+Install addon as before; place LegionGraphics.fx in reshade-shaders/Shaders (standard ReShade.fxh required), reload effects and enable LegionGraphicsLab. EnableMB defaults off; other controls neutral. Uses final ReShade color including HUD, not native pre-HUD. Motion blur binds an existing typed RG16_FLOAT SRV only if tracked as full shader_resource on the runtime graphics queue; otherwise fails closed. No new barriers or live readback. Vector scale is experimental. Native bloom/fog unchanged. Disable native motion blur for testing. Existing Ctrl+F6/F7 preserved.
