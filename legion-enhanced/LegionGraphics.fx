@@ -37,4 +37,4 @@ float4 PS(float4 pos:SV_Position,float2 uv:TEXCOORD):SV_Target{
  col*=exp2(Exposure);col=(col-0.5)*Contrast+0.5;float lum=dot(col,float3(0.2126,0.7152,0.0722));col=lerp(lum.xxx,col,Saturation);col*=float3(1+Temperature*0.12,1,1-Temperature*0.12);col*=1-Vignette*smoothstep(0.25,0.7,rad);
  return float4(saturate(col),1);
 }
-technique LegionGraphicsLab { pass { VertexShader=PostProcessVS; PixelShader=PS; } }
+technique LegionGraphicsLab < enabled=false; > { pass { VertexShader=PostProcessVS; PixelShader=PS; } }

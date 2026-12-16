@@ -14,8 +14,9 @@ jobs:
       - run: cmake --build build-lab --config Release
       - uses: actions/upload-artifact@v4
         with:
-          name: WDLegion-Enhanced-v0.9-SceneBoundary
+          name: WDLegion-Enhanced-v0.10-SceneGraphics
           path: |
             build-lab/Release/*.addon64
             legion-enhanced/README.md
+            legion-enhanced/LegionGraphics.fx
           if-no-files-found: error
