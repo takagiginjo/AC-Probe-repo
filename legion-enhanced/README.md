@@ -10,3 +10,6 @@ Ctrl+F7 or Dump velocity captures a fresh, same-graphics-queue scene-sized RG16 
 
 ## v0.6 graphics experiment
 Install addon as before; place LegionGraphics.fx in reshade-shaders/Shaders (standard ReShade.fxh required), reload effects and enable LegionGraphicsLab. EnableMB defaults off; other controls neutral. Uses final ReShade color including HUD, not native pre-HUD. Motion blur binds an existing typed RG16_FLOAT SRV only if tracked as full shader_resource on the runtime graphics queue; otherwise fails closed. No new barriers or live readback. Vector scale is experimental. Native bloom/fog unchanged. Disable native motion blur for testing. Existing Ctrl+F6/F7 preserved.
+
+## v0.7 HUD boundary probe
+Remove/disable LegionGraphics.fx from v0.6. Ctrl+F8 or overlay button records three frames of scene-sized draws (including indexed UI candidates), indirect commands, compute dispatches, texture copies and command-list submission markers. Recording sequence is not GPU execution order. Compare normal gameplay with HUD disabled if available, plus pause menu. Ctrl+F7 and Ctrl+F6 retained. No final-frame effect binding, no native injection yet.
