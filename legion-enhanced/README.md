@@ -13,3 +13,6 @@ Install addon as before; place LegionGraphics.fx in reshade-shaders/Shaders (sta
 
 ## v0.7 HUD boundary probe
 Remove/disable LegionGraphics.fx from v0.6. Ctrl+F8 or overlay button records three frames of scene-sized draws (including indexed UI candidates), indirect commands, compute dispatches, texture copies and command-list submission markers. Recording sequence is not GPU execution order. Compare normal gameplay with HUD disabled if available, plus pause menu. Ctrl+F7 and Ctrl+F6 retained. No final-frame effect binding, no native injection yet.
+
+## v0.8 HUD isolation
+At 1920x1080 only: Ctrl+F9 tests shader 21a3a0d9f4563834 (direct four-vertex fullscreen draw); Ctrl+F10 tests 9ee9db43c534ff61 (direct indexed draw). Both require one render target, no depth attachment, and one instance. Ctrl+F11 stops. Tests expire at 180 frames or five seconds, whichever comes first. Overlay shows cumulative match/skip counts. Keep old LegionGraphics.fx disabled. Compare each test separately in gameplay and send screenshots plus addon log. No pre-HUD injection or custom effects yet. Suppression may cause black/stale frames, and already recorded commands cannot be restored retroactively.

@@ -20,6 +20,10 @@ static FILE *logfile=nullptr;
 static unsigned frame=0,mode=0,skipped=0,trace=0;
 static bool armed=false;
 static bool preview=false;
+static unsigned hud_test=0,hud_test_until=0,hud_test_matches[3]={},hud_test_skips[3]={};
+static ULONGLONG hud_test_deadline=0;
+static void start_hud_test(unsigned id){armed=false;hud_test=id;hud_test_until=frame+180;hud_test_deadline=GetTickCount64()+5000;if(logfile){fprintf(logfile,"HUD_ISOLATE START candidate=%u frame=%u\n",id,frame);fflush(logfile);}}
+static void stop_hud_test(){if(hud_test&&logfile){fprintf(logfile,"HUD_ISOLATE END candidate=%u frame=%u matches=%u skips=%u\n",hud_test,frame,hud_test_matches[hud_test],hud_test_skips[hud_test]);fflush(logfile);}hud_test=0;}
 static unsigned matches[6]={};
 static unsigned armed_frames=0;
 static unsigned last_velocity_frame=0;
@@ -165,10 +169,27 @@ static bool pass(command_list*c,bool compute,bool full){if(!dx(c->get_device()))
  if(full&&!compute&&trace<3000&&logfile){for(auto r:s.rt){auto v=views.find(r.handle);if(v==views.end())continue;auto t=textures.find(v->second.handle);if(t==textures.end())continue;auto key=h^(v->second.handle*0x9e3779b97f4a7c15ull);if(seen.insert(key).second){++trace;fprintf(logfile,"FULLSCREEN frame=%u shader=%016llx res=%llx %ux%u fmt=%u\n",frame,(unsigned long long)h,(unsigned long long)v->second.handle,t->second.texture.width,t->second.texture.height,unsigned(t->second.texture.format));}}}
  // Explicit opt-in, only exact known shader hashes, only direct fullscreen draws or dispatches.
  for(unsigned k=1;k<6;k++)if(h==targets[k]&&(compute||full))++matches[k];
- if(!hud_active&&armed&&mode>0&&h==targets[mode]&&(compute||full)){++skipped;return true;}return false;
+ if(!hud_active&&!hud_test&&armed&&mode>0&&h==targets[mode]&&(compute||full)){++skipped;return true;}return false;
 }
-static bool draw(command_list*c,uint32_t n,uint32_t inst,uint32_t,uint32_t){if(dx(c->get_device())){std::lock_guard<std::mutex>l(mx);hud_trace(c,"DRAW",n,inst,false);}return pass(c,false,inst==1&&(n==3||n==4||n==6));}
-static bool indexed(command_list*c,uint32_t n,uint32_t inst,uint32_t,int32_t,uint32_t){if(dx(c->get_device())){std::lock_guard<std::mutex>l(mx);hud_trace(c,"INDEXED",n,inst,false);}return pass(c,false,inst==1&&n==6);}
+static bool isolate_hud(command_list*c,bool indexed_draw,uint32_t n,uint32_t inst){
+ if(own_copy||inst!=1)return false;
+ auto it=lists.find(c);if(it==lists.end())return false;auto&s=it->second;
+ unsigned id=0;
+ if(!indexed_draw&&n==4&&s.ps==0x21a3a0d9f4563834ull)id=1;
+ if(indexed_draw&&s.ps==0x9ee9db43c534ff61ull)id=2;
+ if(!id||s.rt.size()!=1||s.depth.handle)return false;
+ auto v=views.find(s.rt[0].handle);if(v==views.end())return false;
+ auto t=textures.find(v->second.handle);if(t==textures.end())return false;auto&r=t->second;
+ if(r.type!=resource_type::texture_2d||r.texture.width!=1920||r.texture.height!=1080)return false;
+ ++hud_test_matches[id];
+ if(hud_test&& (frame>=hud_test_until||GetTickCount64()>=hud_test_deadline))stop_hud_test();
+ if(hud_test!=id||hud_active||capturing)return false;
+ ++hud_test_skips[id];
+ if(hud_test_skips[id]<=10&&logfile){fprintf(logfile,"HUD_ISOLATE SKIP candidate=%u frame=%u shader=%016llx count=%u target=%llx\n",id,frame,(unsigned long long)s.ps,n,(unsigned long long)v->second.handle);fflush(logfile);}
+ return true;
+}
+static bool draw(command_list*c,uint32_t n,uint32_t inst,uint32_t,uint32_t){if(dx(c->get_device())){std::lock_guard<std::mutex>l(mx);hud_trace(c,"DRAW",n,inst,false);if(isolate_hud(c,false,n,inst))return true;}return pass(c,false,inst==1&&(n==3||n==4||n==6));}
+static bool indexed(command_list*c,uint32_t n,uint32_t inst,uint32_t,int32_t,uint32_t){if(dx(c->get_device())){std::lock_guard<std::mutex>l(mx);hud_trace(c,"INDEXED",n,inst,false);if(isolate_hud(c,true,n,inst))return true;}return pass(c,false,inst==1&&n==6);}
 static bool dispatch(command_list*c,uint32_t x,uint32_t y,uint32_t z){if(dx(c->get_device())){std::lock_guard<std::mutex>l(mx);hud_trace(c,"DISPATCH",x,y,true);}return pass(c,true,true);}
 static void barrier(command_list*c,uint32_t n,const resource*r,const resource_usage*old,const resource_usage*next){if(!dx(c->get_device()))return;std::lock_guard<std::mutex>l(mx);if(own_copy||!old||!next)return;for(unsigned i=0;i<n;i++){if(!velocity.count(r[i].handle))continue;recorded_barriers[c][r[i].handle]=next[i];usage[r[i].handle]=next[i];if(!logfile||trace>=3000)continue;uint64_t k=r[i].handle^(uint64_t(unsigned(old[i]))<<32)^uint64_t(unsigned(next[i]));if(seen.insert(k).second){++trace;fprintf(logfile,"VELOCITY_BARRIER frame=%u res=%llx old=%x new=%x\n",frame,(unsigned long long)r[i].handle,unsigned(old[i]),unsigned(next[i]));}}}
 
@@ -239,9 +260,17 @@ static void live_effect(effect_runtime*rt,command_list*,resource_view,resource_v
 
 static void overlay(effect_runtime*){
  std::lock_guard<std::mutex>l(mx);
- ImGui::TextUnformatted("Legion Enhanced v0.7 | HUD Boundary Probe");
+ ImGui::TextUnformatted("Legion Enhanced v0.8 | HUD Isolation");
  if(ImGui::Button("Capture HUD boundary (Ctrl+F8)"))hud_requested=true;
  ImGui::Text("HUD trace: %s | events %u",hud_status.c_str(),hud_lines);
+ ImGui::Separator();
+ ImGui::TextUnformatted("HUD isolation: 1080p, direct draws only");
+ if(ImGui::Button("Test A: scene composition (Ctrl+F9)"))start_hud_test(1);
+ if(ImGui::Button("Test B: indexed overlay (Ctrl+F10)"))start_hud_test(2);
+ if(ImGui::Button("Stop isolation (Ctrl+F11)"))stop_hud_test();
+ ImGui::Text("Active test: %u (expires after 180 frames or 5 seconds)",hud_test);
+ ImGui::Text("A matches %u / skipped %u",hud_test_matches[1],hud_test_skips[1]);
+ ImGui::Text("B matches %u / skipped %u",hud_test_matches[2],hud_test_skips[2]);
  ImGui::TextWrapped("%s",live_status.c_str());
  ImGui::TextDisabled("Remove or disable old LegionGraphics.fx. No final-frame effects in this build.");
  if(ImGui::Button("Capture atmosphere (Ctrl+F6)"))capture_requested=true;
@@ -261,8 +290,14 @@ static void overlay(effect_runtime*){
  ImGui::TextDisabled("One-shot readback; may briefly stall. No blur applied.");
  ImGui::TextWrapped("Shader suppression can corrupt rendering. Disable before continuing gameplay.");
 }
-static void present(effect_runtime*runtime){ {std::lock_guard<std::mutex>l(mx);static bool prev_dump=false;bool key=(GetAsyncKeyState(VK_CONTROL)&0x8000)&&(GetAsyncKeyState(VK_F7)&0x8000);if(key&&!prev_dump)dump_requested=true;prev_dump=key;}dump_velocity(runtime);std::lock_guard<std::mutex>l(mx);++frame;static bool prev_hud=false;bool hk=(GetAsyncKeyState(VK_CONTROL)&0x8000)&&(GetAsyncKeyState(VK_F8)&0x8000);if(hk&&!prev_hud)hud_requested=true;prev_hud=hk;if(hud_active&&frame-hud_start>=3)end_hud();if(hud_requested&&!hud_active)begin_hud();if(hud_active)armed=false;static bool prev_capture=false;bool capture_key=(GetAsyncKeyState(VK_CONTROL)&0x8000)&&(GetAsyncKeyState(VK_F6)&0x8000);if(capture_key&&!prev_capture)capture_requested=true;prev_capture=capture_key;if(capturing&&frame-capture_start>=8)finish_capture();if(capture_requested&&!capturing)begin_capture();if(armed){if(++armed_frames>=60){armed=false;armed_frames=0;if(logfile)fprintf(logfile,"AUTO_DISARM after 60 frames\n");}}else armed_frames=0;static bool prev1=false,prev2=false;bool k1=(GetAsyncKeyState(VK_F9)&0x8000)!=0,k2=(GetAsyncKeyState(VK_F10)&0x8000)!=0;if(k1&&!prev1){armed=false;mode=(mode+1)%6;if(logfile)fprintf(logfile,"SELECT %u %s (disarmed)\n",mode,names[mode]);}if(k2&&!prev2){armed=mode!=0&&!armed;if(logfile)fprintf(logfile,"ARM %u %s\n",unsigned(armed),names[mode]);}prev1=k1;prev2=k2;if(logfile&&frame%120==0){fprintf(logfile,"FRAME %u mode=%u armed=%u skipped=%u velocity=%zu trace=%u\n",frame,mode,unsigned(armed),skipped,velocity.size(),trace);fflush(logfile);}}
-BOOL APIENTRY DllMain(HMODULE m,DWORD reason,LPVOID){if(reason==DLL_PROCESS_ATTACH){if(!reshade::register_addon(m))return FALSE;wchar_t path[MAX_PATH];DWORD n=GetModuleFileNameW(m,path,MAX_PATH);if(n&&n<MAX_PATH){std::wstring p(path,n);p.resize(p.find_last_of(L'.'));logfile=_wfopen((p+L".log").c_str(),L"w");}if(logfile){fprintf(logfile,"Legion Enhanced v0.7 HUD Boundary Probe | Ctrl+F6 capture, F9 select, F10 toggle\n");fflush(logfile);}using reshade::addon_event;
+static void present(effect_runtime*runtime){ {std::lock_guard<std::mutex>l(mx);static bool prev_dump=false;bool key=(GetAsyncKeyState(VK_CONTROL)&0x8000)&&(GetAsyncKeyState(VK_F7)&0x8000);if(key&&!prev_dump)dump_requested=true;prev_dump=key;}dump_velocity(runtime);std::lock_guard<std::mutex>l(mx);++frame;
+ if(hud_test&&(frame>=hud_test_until||GetTickCount64()>=hud_test_deadline))stop_hud_test();
+ static bool pa=false,pb=false,pc=false;
+ bool ctrl=(GetAsyncKeyState(VK_CONTROL)&0x8000)!=0;
+ bool a=ctrl&&(GetAsyncKeyState(VK_F9)&0x8000),b=ctrl&&(GetAsyncKeyState(VK_F10)&0x8000),cc=ctrl&&(GetAsyncKeyState(VK_F11)&0x8000);
+ if(a&&!pa)start_hud_test(1);if(b&&!pb)start_hud_test(2);if(cc&&!pc)stop_hud_test();pa=a;pb=b;pc=cc;
+ static bool prev_hud=false;bool hk=(GetAsyncKeyState(VK_CONTROL)&0x8000)&&(GetAsyncKeyState(VK_F8)&0x8000);if(hk&&!prev_hud)hud_requested=true;prev_hud=hk;if(hud_active&&frame-hud_start>=3)end_hud();if(hud_requested&&!hud_active)begin_hud();if(hud_active){armed=false;stop_hud_test();}static bool prev_capture=false;bool capture_key=(GetAsyncKeyState(VK_CONTROL)&0x8000)&&(GetAsyncKeyState(VK_F6)&0x8000);if(capture_key&&!prev_capture)capture_requested=true;prev_capture=capture_key;if(capturing&&frame-capture_start>=8)finish_capture();if(capture_requested&&!capturing){stop_hud_test();begin_capture();}if(armed){if(++armed_frames>=60){armed=false;armed_frames=0;if(logfile)fprintf(logfile,"AUTO_DISARM after 60 frames\n");}}else armed_frames=0;static bool prev1=false,prev2=false;bool k1=!ctrl&&(GetAsyncKeyState(VK_F9)&0x8000)!=0,k2=!ctrl&&(GetAsyncKeyState(VK_F10)&0x8000)!=0;if(k1&&!prev1){armed=false;mode=(mode+1)%6;if(logfile)fprintf(logfile,"SELECT %u %s (disarmed)\n",mode,names[mode]);}if(k2&&!prev2){armed=mode!=0&&!armed;if(logfile)fprintf(logfile,"ARM %u %s\n",unsigned(armed),names[mode]);}prev1=k1;prev2=k2;if(logfile&&frame%120==0){fprintf(logfile,"FRAME %u mode=%u armed=%u skipped=%u velocity=%zu trace=%u\n",frame,mode,unsigned(armed),skipped,velocity.size(),trace);fflush(logfile);}}
+BOOL APIENTRY DllMain(HMODULE m,DWORD reason,LPVOID){if(reason==DLL_PROCESS_ATTACH){if(!reshade::register_addon(m))return FALSE;wchar_t path[MAX_PATH];DWORD n=GetModuleFileNameW(m,path,MAX_PATH);if(n&&n<MAX_PATH){std::wstring p(path,n);p.resize(p.find_last_of(L'.'));logfile=_wfopen((p+L".log").c_str(),L"w");}if(logfile){fprintf(logfile,"Legion Enhanced v0.8 HUD Isolation | Ctrl+F6 capture, F9 select, F10 toggle\n");fflush(logfile);}using reshade::addon_event;
 reshade::register_event<addon_event::init_resource>(init_res);
 reshade::register_event<addon_event::destroy_resource>(destroy_res);
 reshade::register_event<addon_event::init_resource_view>(init_view);
