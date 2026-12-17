@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.20)
+project(RTSSCompatProbe LANGUAGES CXX)
+add_library(RTSSCompatProbe SHARED probe.cpp)
+target_compile_features(RTSSCompatProbe PRIVATE cxx_std_17)
+target_include_directories(RTSSCompatProbe PRIVATE deps/reshade/include)
+target_compile_definitions(RTSSCompatProbe PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
+set_target_properties(RTSSCompatProbe PROPERTIES OUTPUT_NAME "Gughech-RTSS-Compat" SUFFIX ".addon64")

@@ -1,0 +1,24 @@
+name: RTSS Compatibility Probe
+on:
+  push:
+    branches: [main]
+    paths: ['rtss-compat/**', '.github/workflows/rtss-compat.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - run: git clone --depth 1 --branch v6.8.0 https://github.com/crosire/reshade.git rtss-compat/deps/reshade
+      - run: cmake -S rtss-compat -B build-rtss-compat -A x64
+      - run: cmake --build build-rtss-compat --config Release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Gughech-RTSS-Compat-v0.1
+          path: |
+            build-rtss-compat/Release/*.addon64
+            rtss-compat/Gughech-RTSS-Compat.ini
+            rtss-compat/README.md
+          if-no-files-found: error
