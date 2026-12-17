@@ -12,7 +12,13 @@
 #include <algorithm>
 #include <utility>
 using namespace reshade::api;
+#ifdef BLACKFLAG_RESYNCED_PROBE
+extern "C" __declspec(dllexport) const char *NAME="Black Flag Resynced DX12 Probe";
+static constexpr const char *probe_banner="Black Flag Resynced DX12 Probe v0.1 - motion/depth/post candidates";
+#else
 extern "C" __declspec(dllexport) const char *NAME="Legion DX12 Probe";
+static constexpr const char *probe_banner="Legion DX12 Probe v0.4 lighting and post";
+#endif
 extern "C" __declspec(dllexport) const char *DESCRIPTION="Read-only DX12 resource and pipeline survey.";
 static std::mutex mx;
 static FILE *logfile=nullptr;
@@ -32,7 +38,14 @@ static size_t stored_bytes=0;
 static unsigned focus_lines=0;
 static unsigned post_lines=0;
 static std::unordered_set<uint64_t> post_seen,post_dumped;
-static bool candidate(unsigned f){return f>=33&&f<=38 || f==16||f==15||f==17||f==18;}
+static bool candidate(unsigned f){
+#ifdef BLACKFLAG_RESYNCED_PROBE
+ // DXGI RG velocity formats plus commonly used depth/typeless views.
+ // These are candidates only: the actual vector encoding must be validated.
+ if((f>=39&&f<=47)||(f>=53&&f<=59))return true;
+#endif
+ return (f>=33&&f<=38)||f==16||f==15||f==17||f==18;
+}
 static bool location(device*d,descriptor_table t,unsigned binding,descriptor_heap &heap,uint32_t &offset){if(!t.handle)return false;d->get_descriptor_heap_offset(t,binding,0,&heap,&offset);return heap.handle!=0;}
 
 static std::unordered_map<uint64_t,Tex> textures;
@@ -139,7 +152,7 @@ static void present(effect_runtime*){std::lock_guard<std::mutex> l(mx);++frame;i
 BOOL APIENTRY DllMain(HMODULE m,DWORD reason,LPVOID){
  if(reason==DLL_PROCESS_ATTACH){if(!reshade::register_addon(m))return FALSE;
  wchar_t path[MAX_PATH];DWORD n=GetModuleFileNameW(m,path,MAX_PATH);if(n&&n<MAX_PATH){std::wstring p(path,n);p.resize(p.find_last_of(L'.'));logfile=_wfopen((p+L".log").c_str(),L"w");dir=p+L"-shaders";CreateDirectoryW(dir.c_str(),nullptr);}
- if(logfile){fprintf(logfile,"Legion DX12 Probe v0.4 lighting and post\n");fflush(logfile);}
+ if(logfile){fprintf(logfile,"%s\n",probe_banner);fflush(logfile);}
  using reshade::addon_event;
  reshade::register_event<addon_event::init_resource>(on_resource);
  reshade::register_event<addon_event::destroy_resource>(on_destroy_resource);

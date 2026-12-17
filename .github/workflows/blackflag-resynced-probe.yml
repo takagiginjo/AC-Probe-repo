@@ -1,0 +1,21 @@
+name: Black Flag Resynced DX12 Probe
+on:
+  push:
+    branches: [main]
+    paths: ['legion-dx12/**', '.github/workflows/blackflag-resynced-probe.yml', 'BLACKFLAG-RESYNCED.md']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - run: git clone --depth 1 --branch v6.8.0 https://github.com/crosire/reshade.git legion-dx12/deps/reshade
+      - run: cmake -S legion-dx12 -B build-blackflag -A x64
+      - run: cmake --build build-blackflag --config Release --target BlackFlagResyncedProbe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ACBlackFlagResynced-DX12-Probe-v0.1
+          path: build-blackflag/Release/*BlackFlagResynced*.addon64
+          if-no-files-found: error
