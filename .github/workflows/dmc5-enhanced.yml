@@ -17,7 +17,7 @@ jobs:
       - run: cmake --build build-dmc5-enhanced --config Release
       - uses: actions/upload-artifact@v4
         with:
-          name: DMC5-Motivated-Enhanced-v0.1-experimental
+          name: DMC5-Motivated-Enhanced-v0.2-indexed
           path: |
             build-dmc5-enhanced/Release/*.addon64
             dmc5-enhanced/README.md
