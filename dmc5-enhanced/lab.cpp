@@ -24,7 +24,11 @@ static unsigned scene_pipelines=0,scene_binds=0,scene_draws=0,indexed_draws=0,ve
 static constexpr uint64_t scene_hash=0x39cffecfa61a708bull;
 static constexpr uint64_t velocity_hash=0x914de454769b0352ull, depth_pass_hash=0x3fe651e37dc0282eull;
 static command_queue* graphics_queue=nullptr;
-static bool isdx(device*d){return d->get_api()==device_api::d3d12;}
+static bool isdx(device*d){return d&&d->get_api()==device_api::d3d12;}
+static std::atomic<unsigned long long> raw_presents{0},effect_presents{0},all_pipelines{0},all_draws{0},all_dispatches{0};
+static std::atomic<unsigned> api_seen{0};
+static const char* api_name(unsigned a){return a==unsigned(device_api::d3d12)?"DX12":a==unsigned(device_api::d3d11)?"DX11":a==0?"not observed":"other";}
+static void init_device(device*d){if(!d)return;api_seen=unsigned(d->get_api());if(dmc_log){fprintf(dmc_log,"DEVICE api=%x (%s)\n",api_seen.load(),api_name(api_seen.load()));fflush(dmc_log);}}
 struct Texture{resource_desc desc;resource_view srv={0};};
 struct Table{shader_stage stage;pipeline_layout layout;uint32_t first;std::vector<descriptor_table> tables;std::vector<uint32_t> offsets;};
 struct Push{shader_stage stage;pipeline_layout layout;uint32_t param;descriptor_table_update update;std::vector<buffer_range> buffers;};
@@ -54,11 +58,11 @@ static void destroy_res(device*d,resource h){if(internal||!isdx(d))return;std::l
 static void init_view(device*d,resource r,resource_usage kind,const resource_view_desc&v,resource_view h){if(internal||!isdx(d))return;std::lock_guard<std::mutex>l(mx);auto i=textures.find(r.handle);if(i==textures.end())return;views[h.handle]=r;if((unsigned(kind)&unsigned(resource_usage::shader_resource))&&(v.format==format::r16g16_float||v.format==format::r32_float))i->second.srv=h;}
 static void destroy_view(device*d,resource_view h){if(internal||!isdx(d))return;std::lock_guard<std::mutex>l(mx);auto v=views.find(h.handle);if(v!=views.end()){auto t=textures.find(v->second.handle);if(t!=textures.end()&&t->second.srv.handle==h.handle)t->second.srv={0};views.erase(v);}}
 static void init_pipe(device*d,pipeline_layout,uint32_t n,const pipeline_subobject*s,pipeline p){
- if(internal||!isdx(d))return;unsigned kind=0;
+ if(internal)return;++all_pipelines;if(!isdx(d))return;unsigned kind=0;
  for(unsigned i=0;i<n;i++){if(!s[i].data||!s[i].count)continue;
  if(s[i].type!=pipeline_subobject_type::pixel_shader&&s[i].type!=pipeline_subobject_type::compute_shader)continue;
- auto&a=*(const shader_desc*)s[i].data;if(!a.code||!a.code_size)continue;auto h=hash(a.code,a.code_size);
- if(h==scene_hash)kind=1;else if(h==velocity_hash)kind=2;else if(h==depth_pass_hash)kind=3;}
+ for(unsigned j=0;j<s[i].count;j++){auto&a=((const shader_desc*)s[i].data)[j];if(!a.code||!a.code_size)continue;auto h=hash(a.code,a.code_size);
+ if(h==scene_hash)kind=1;else if(h==velocity_hash)kind=2;else if(h==depth_pass_hash)kind=3;}}
  if(kind){std::lock_guard<std::mutex>l(mx);pipelines[p.handle]=kind;if(kind==1)++scene_pipelines;if(dmc_log){fprintf(dmc_log,"MATCH pipeline=%llx kind=%u\n",(unsigned long long)p.handle,kind);fflush(dmc_log);}}
 }
 static void destroy_pipe(device*d,pipeline p){if(internal||!isdx(d))return;std::lock_guard<std::mutex>l(mx);pipelines.erase(p.handle);}
@@ -95,7 +99,7 @@ static resource bound_resource(command_list*c,const State&s,bool compute,unsigne
  if(result.handle&&result.handle!=it->second.res.handle)return {0};result=it->second.res;}
  return result;}
 static bool dispatch(command_list*c,uint32_t,uint32_t,uint32_t){
- if(internal||!enabled.load()||!isdx(c->get_device()))return false;std::lock_guard<std::mutex>l(mx);auto i=lists.find(c);if(i==lists.end()||!i->second.velocity_pass)return false;
+ if(internal)return false;++all_dispatches;if(!enabled.load()||!isdx(c->get_device()))return false;std::lock_guard<std::mutex>l(mx);auto i=lists.find(c);if(i==lists.end()||!i->second.velocity_pass)return false;
  ++velocity_dispatches;auto res=bound_resource(c,i->second,true,2,0,descriptor_type::unordered_access_view);auto t=textures.find(res.handle);
  if(t!=textures.end()&&(t->second.desc.texture.format==format::r16g16_float||t->second.desc.texture.format==format::r16g16_typeless)){motion_seen[res.handle]=frame;}
  return false;}
@@ -219,7 +223,7 @@ static void restore(command_list*c,const State&s){
 }
 
 static bool draw_impl(command_list*c,uint32_t n,uint32_t inst,uint32_t first,uint32_t fi,bool indexed,int32_t vertex_offset){
- if(internal||!enabled.load(std::memory_order_relaxed)||!isdx(c->get_device()))return false;
+ if(internal)return false;++all_draws;if(!enabled.load(std::memory_order_relaxed)||!isdx(c->get_device()))return false;
  State saved;resource_view motion={0},depth_view={0};resource target={0};resource_desc desc;GraphicsSettings cfg;format fmt=format::unknown;
  {std::lock_guard<std::mutex>l(mx);auto i=lists.find(c);if(i==lists.end())return false;auto&s=i->second;
  if(s.target){++scene_draws;if(indexed)++indexed_draws;}
@@ -265,8 +269,20 @@ static bool draw_impl(command_list*c,uint32_t n,uint32_t inst,uint32_t first,uin
 }
 static bool draw(command_list*c,uint32_t n,uint32_t inst,uint32_t first,uint32_t fi){return draw_impl(c,n,inst,first,fi,false,0);}
 static bool indexed(command_list*c,uint32_t n,uint32_t inst,uint32_t first,int32_t base,uint32_t fi){return draw_impl(c,n,inst,first,fi,true,base);}
-static void present(effect_runtime*r){if(!isdx(r->get_device()))return;std::lock_guard<std::mutex>l(mx);graphics_queue=r->get_command_queue();++frame;if(dmc_log&&frame%120==0){fprintf(dmc_log,"FRAME %u enabled=%u hits=%u applied=%u blocked=%u velocity=%u status=%s\n",frame,unsigned(enabled.load()),hits,applied,blocked,mb_hits,native_status);fprintf(dmc_log,"DIAG pipelines=%u binds=%u draws=%u indexed=%u velocity_dispatch=%u\n",scene_pipelines,scene_binds,scene_draws,indexed_draws,velocity_dispatches);fflush(dmc_log);}}
-static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::TextUnformatted("DMC5 Motivated Enhanced v0.2 | Native Graphics");
+static void report_locked(const char* origin){
+ if(!dmc_log)return;fprintf(dmc_log,"%s api=%x (%s) raw_present=%llu effect_present=%llu total_pipelines=%llu total_draws=%llu total_dispatches=%llu frame=%u matched=%u applied=%u blocked=%u velocity=%u status=%s\n",origin,api_seen.load(),api_name(api_seen.load()),raw_presents.load(),effect_presents.load(),all_pipelines.load(),all_draws.load(),all_dispatches.load(),frame,hits,applied,blocked,mb_hits,native_status);
+ fprintf(dmc_log,"DIAG target_pipelines=%u binds=%u draws=%u indexed=%u velocity_dispatch=%u\n",scene_pipelines,scene_binds,scene_draws,indexed_draws,velocity_dispatches);fflush(dmc_log);
+}
+static void raw_present(command_queue*q,swapchain*sc,const rect*,const rect*,uint32_t,const rect*){
+ if(!q||!sc)return;auto n=++raw_presents;auto*d=q->get_device();if(d)api_seen=unsigned(d->get_api());std::lock_guard<std::mutex>l(mx);
+ if(isdx(d)&&effect_presents.load()==0){graphics_queue=q;++frame;}
+ if(n==1||n%120==0)report_locked("RAW_PRESENT");
+}
+static void present(effect_runtime*r){auto n=++effect_presents;auto*d=r->get_device();if(d)api_seen=unsigned(d->get_api());std::lock_guard<std::mutex>l(mx);if(isdx(d)){graphics_queue=r->get_command_queue();++frame;}if(n==1||n%120==0)report_locked("EFFECT_PRESENT");}
+static void overlay(effect_runtime*r){auto*d=r->get_device();if(d)api_seen=unsigned(d->get_api());std::lock_guard<std::mutex>l(mx);static bool first=true;if(first){report_locked("OVERLAY");first=false;}ImGui::TextUnformatted("DMC5 Motivated Enhanced v0.3 | Native Graphics");
+ ImGui::Text("API %s | raw %llu | effects %llu",api_name(api_seen.load()),raw_presents.load(),effect_presents.load());
+ ImGui::Text("All pipelines %llu | draws %llu | dispatch %llu",all_pipelines.load(),all_draws.load(),all_dispatches.load());
+ if(!isdx(d)){ImGui::TextWrapped("DX12 required for this experimental renderer. No rendering changes on this API.");return;}
  bool e=enabled.load();if(ImGui::Checkbox("Enable pre-HUD graphics",&e))enabled=e;
  ImGui::TextWrapped("%s",native_status);ImGui::Text("Matched %u | applied %u | blocked %u | velocity %u",hits,applied,blocked,mb_hits);
  ImGui::Text("Pipelines %u | binds %u | draws %u | indexed %u",scene_pipelines,scene_binds,scene_draws,indexed_draws);ImGui::Text("Velocity dispatches %u",velocity_dispatches);
@@ -278,10 +294,10 @@ static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::Tex
  ImGui::SliderFloat("Exposure",&settings.exposure,-1,1);ImGui::SliderFloat("Contrast",&settings.contrast,.5,1.5);ImGui::SliderFloat("Saturation",&settings.saturation,0,2);ImGui::SliderFloat("Temperature",&settings.temperature,-1,1);
  ImGui::TextDisabled("No external FX; no capture hooks; Hash-gated scene-only experiment; AO is not full GTAO.");
 }
-BOOL APIENTRY DllMain(HMODULE m,DWORD reason,LPVOID){if(reason==DLL_PROCESS_ATTACH){if(!reshade::register_addon(m))return FALSE;wchar_t p[MAX_PATH];DWORD n=GetModuleFileNameW(m,p,MAX_PATH);if(n&&n<MAX_PATH){std::wstring path(p,n);path.resize(path.find_last_of(L'.'));dmc_log=_wfopen((path+L".log").c_str(),L"w");}if(dmc_log){fprintf(dmc_log,"DMC5 Motivated Enhanced v0.2 native graphics; indexed fullscreen support; explicit match diagnostics\n");fflush(dmc_log);}
+BOOL APIENTRY DllMain(HMODULE m,DWORD reason,LPVOID){if(reason==DLL_PROCESS_ATTACH){if(!reshade::register_addon(m))return FALSE;wchar_t p[MAX_PATH];DWORD n=GetModuleFileNameW(m,p,MAX_PATH);if(n&&n<MAX_PATH){std::wstring path(p,n);path.resize(path.find_last_of(L'.'));dmc_log=_wfopen((path+L".log").c_str(),L"w");}if(dmc_log){fprintf(dmc_log,"DMC5 Motivated Enhanced v0.3; API-independent diagnostics; raw present fallback; all shader descriptors\n");fflush(dmc_log);}
 using reshade::addon_event;
 #define REG(e,f) reshade::register_event<addon_event::e>(f)
-REG(init_resource,init_res);REG(destroy_resource,destroy_res);REG(init_resource_view,init_view);REG(destroy_resource_view,destroy_view);REG(init_pipeline,init_pipe);REG(destroy_pipeline,destroy_pipe);REG(reset_command_list,reset);REG(destroy_command_list,reset);REG(bind_pipeline,bind);REG(bind_render_targets_and_depth_stencil,rt);REG(begin_render_pass,begin);REG(end_render_pass,end);REG(bind_viewports,vp);REG(bind_scissor_rects,sc);REG(bind_pipeline_states,dyn);REG(bind_descriptor_tables,tables);REG(push_descriptors,push);REG(push_constants,constants);REG(bind_vertex_buffers,vb);REG(bind_index_buffer,ib);REG(barrier,barriers);REG(execute_command_list,execute);REG(update_descriptor_tables,update_descriptors);REG(copy_descriptor_tables,copy_descriptors);REG(dispatch,dispatch);REG(draw,draw);REG(draw_indexed,indexed);REG(reshade_present,present);
+REG(init_device,init_device);REG(present,raw_present);REG(init_resource,init_res);REG(destroy_resource,destroy_res);REG(init_resource_view,init_view);REG(destroy_resource_view,destroy_view);REG(init_pipeline,init_pipe);REG(destroy_pipeline,destroy_pipe);REG(reset_command_list,reset);REG(destroy_command_list,reset);REG(bind_pipeline,bind);REG(bind_render_targets_and_depth_stencil,rt);REG(begin_render_pass,begin);REG(end_render_pass,end);REG(bind_viewports,vp);REG(bind_scissor_rects,sc);REG(bind_pipeline_states,dyn);REG(bind_descriptor_tables,tables);REG(push_descriptors,push);REG(push_constants,constants);REG(bind_vertex_buffers,vb);REG(bind_index_buffer,ib);REG(barrier,barriers);REG(execute_command_list,execute);REG(update_descriptor_tables,update_descriptors);REG(copy_descriptor_tables,copy_descriptors);REG(dispatch,dispatch);REG(draw,draw);REG(draw_indexed,indexed);REG(reshade_present,present);
 #undef REG
 reshade::register_overlay("DMC5 Motivated Enhanced",overlay);
 }else if(reason==DLL_PROCESS_DETACH){reshade::unregister_overlay("DMC5 Motivated Enhanced",overlay);reshade::unregister_addon(m);if(dmc_log)fclose(dmc_log);}return TRUE;}

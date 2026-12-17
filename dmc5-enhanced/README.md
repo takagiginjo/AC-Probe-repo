@@ -5,3 +5,7 @@ Install: close game, remove probe and any older custom enhancement addons; use e
 
 ## v0.2
 Adds indexed 6-index fullscreen draw support (the original probe captured both direct and indexed draws). Separates pipeline discovery, binds, draw hits, indexed hits and velocity dispatch counters. Reports exact guard failure instead of silently waiting. Existing render-pass and resource-state guards remain. Runtime behavior and RTSS compatibility remain unverified.
+
+
+## v0.3 detection revision
+Scans every shader descriptor in each pipeline subobject, adds API-independent callback totals and separate raw/effect-present counters, logs first frame and first overlay, and uses raw DX12 presentation as frame/queue fallback before effect presentation is observed. DX11 is reported explicitly, not injected. Exact scene/velocity/depth matching and existing state guards remain. This is a detection fix attempt, not verified in-game. Test with Steam Overlay disabled and same working DX12 DLAA configuration as original probe. Remove old addon and probe, try exposure first; send log if no effect.
