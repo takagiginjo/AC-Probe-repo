@@ -1,0 +1,23 @@
+name: DMC5 Motivated DX12 Probe
+on:
+  push:
+    branches: [main]
+    paths: ['dmc5-probe/**', '.github/workflows/dmc5-probe.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - run: git clone --depth 1 --branch v6.8.0 https://github.com/crosire/reshade.git dmc5-probe/deps/reshade
+      - run: cmake -S dmc5-probe -B build-dmc5 -A x64
+      - run: cmake --build build-dmc5 --config Release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DMC5-Motivated-DX12-Probe-v0.1
+          path: |
+            build-dmc5/Release/*.addon64
+            dmc5-probe/README.md
+          if-no-files-found: error

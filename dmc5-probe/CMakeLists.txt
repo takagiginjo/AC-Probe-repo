@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.20)
+project(DMC5MotivatedProbe LANGUAGES CXX)
+add_library(DMC5MotivatedProbe SHARED probe.cpp)
+target_compile_features(DMC5MotivatedProbe PRIVATE cxx_std_17)
+target_include_directories(DMC5MotivatedProbe PRIVATE deps/reshade/include)
+target_compile_definitions(DMC5MotivatedProbe PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
+set_target_properties(DMC5MotivatedProbe PROPERTIES OUTPUT_NAME "00-DMC5-Motivated-DX12-Probe" SUFFIX ".addon64")
