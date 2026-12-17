@@ -68,7 +68,7 @@ static void barriers(command_list*c,uint32_t n,const resource*r,const resource_u
 static void execute(command_queue*q,command_list*c){if(internal||!isdx(c->get_device()))return;std::lock_guard<std::mutex>l(mx);auto i=pending.find(c);if(i!=pending.end())for(auto&p:i->second)submitted[p.first]={p.second,q,frame};}
 
 struct GraphicsSettings{
- float enabled_mb=0,samples=16,shutter=.5f,scale=.1f;
+ float enabled_mb=0,samples=8,shutter=.5f,scale=.1f;
  float flip=0,maxpx=24,rejection=.25f,debug=0;
  float bloom=0,threshold=.75f,radius=6,ca=0;
  float vignette=0,exposure=0,contrast=1,saturation=1;
@@ -105,7 +105,7 @@ float4 PS(float4 pos:SV_Position):SV_Target{
  float2 delta=displacement(v,px);
  float len=length(delta/px);
  if(len>.35){
- int n=samples>20?24:16;float3 sum=col;float weight=1;
+ int n=samples>12?16:8;float3 sum=col;float weight=1;
  [loop]for(int i=0;i<n;i++){
  float2 p=saturate(uv+delta*((i+.5)/n-.5));
  float2 sd=displacement(motion(p),px);
@@ -215,7 +215,7 @@ static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::Tex
  ImGui::TextWrapped("%s",native_status);ImGui::Text("Matched %u | applied %u | blocked %u | velocity %u",hits,applied,blocked,mb_hits);
  if(ImGui::Button("Reset graphics"))settings=GraphicsSettings{};
  auto toggle=[](const char*name,float&v){bool b=v>.5;if(ImGui::Checkbox(name,&b))v=b?1.f:0.f;};
- toggle("Vector motion blur",settings.enabled_mb);int q=settings.samples>20?1:0;if(ImGui::Combo("Quality",&q,"Performance (16)\0Quality (24)\0"))settings.samples=q?24.f:16.f;
+ toggle("Vector motion blur",settings.enabled_mb);int q=settings.samples>12?1:0;if(ImGui::Combo("Quality",&q,"Performance (8)\0Quality (16)\0"))settings.samples=q?16.f:8.f;
  ImGui::SliderFloat("Shutter speed",&settings.shutter,0,1);ImGui::SliderFloat("Vector scale",&settings.scale,0,2);ImGui::SliderFloat("Maximum pixels",&settings.maxpx,1,64);ImGui::SliderFloat("Velocity rejection",&settings.rejection,0,1);toggle("Flip Y",settings.flip);toggle("Velocity debug",settings.debug);
  ImGui::Separator();ImGui::SliderFloat("Soft bloom",&settings.bloom,0,2);ImGui::SliderFloat("Bloom threshold",&settings.threshold,0,1);ImGui::SliderFloat("Bloom radius",&settings.radius,1,20);ImGui::SliderFloat("Chromatic aberration",&settings.ca,0,3);ImGui::SliderFloat("Vignette",&settings.vignette,0,1);
  ImGui::SliderFloat("Exposure",&settings.exposure,-1,1);ImGui::SliderFloat("Contrast",&settings.contrast,.5,1.5);ImGui::SliderFloat("Saturation",&settings.saturation,0,2);ImGui::SliderFloat("Temperature",&settings.temperature,-1,1);
