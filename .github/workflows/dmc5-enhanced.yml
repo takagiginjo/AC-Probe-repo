@@ -1,0 +1,24 @@
+name: DMC5 Motivated Enhanced
+on:
+  push:
+    branches: [main]
+    paths: ['dmc5-enhanced/**', '.github/workflows/dmc5-enhanced.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - run: git clone --depth 1 --branch v6.8.0 https://github.com/crosire/reshade.git dmc5-enhanced/deps/reshade
+      - run: git -C dmc5-enhanced/deps/reshade submodule update --init --depth 1 deps/imgui
+      - run: cmake -S dmc5-enhanced -B build-dmc5-enhanced -A x64
+      - run: cmake --build build-dmc5-enhanced --config Release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DMC5-Motivated-Enhanced-v0.1-experimental
+          path: |
+            build-dmc5-enhanced/Release/*.addon64
+            dmc5-enhanced/README.md
+          if-no-files-found: error

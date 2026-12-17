@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.20)
+project(DMC5Enhanced LANGUAGES CXX)
+add_library(DMC5Enhanced SHARED lab.cpp)
+target_compile_features(DMC5Enhanced PRIVATE cxx_std_17)
+target_include_directories(DMC5Enhanced PRIVATE deps/reshade/include deps/reshade/deps/imgui)
+target_compile_definitions(DMC5Enhanced PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
+target_link_libraries(DMC5Enhanced PRIVATE user32 d3dcompiler)
+set_target_properties(DMC5Enhanced PROPERTIES OUTPUT_NAME "DMC5-Motivated-Enhanced" SUFFIX ".addon64")
