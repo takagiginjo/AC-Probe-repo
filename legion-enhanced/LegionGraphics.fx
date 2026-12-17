@@ -3,7 +3,7 @@ texture2D NativeVelocity : LEGION_VELOCITY;
 sampler2D Vel { Texture=NativeVelocity; MinFilter=POINT; MagFilter=POINT; MipFilter=POINT; AddressU=CLAMP; AddressV=CLAMP; };
 uniform bool VelocityReady < hidden=true; > = false;
 uniform bool EnableMB < ui_label="Vector motion blur"; > = false;
-uniform int Samples < ui_type="combo"; ui_items="Performance (16)\0Quality (24)\0"; > = 0;
+uniform int Samples < ui_type="combo"; ui_items="Performance (8)\0Quality (16)\0"; > = 0;
 uniform float Shutter < ui_type="slider"; ui_min=0.0; ui_max=1.0; ui_step=0.05; > = 0.5;
 uniform float VectorScale < ui_type="slider"; ui_min=0.0; ui_max=2.0; ui_step=0.025; > = 0.1;
 uniform bool FlipY = false;
@@ -28,7 +28,7 @@ float4 PS(float4 pos:SV_Position,float2 uv:TEXCOORD):SV_Target{
  if(VelocityDebug)return float4(saturate(float3(0.5+v*4,length(v)*8)),1);
  float2 delta=v*VectorScale*Shutter;
  float len=length(delta/px);delta*=min(1.0,MaxPixels/max(len,0.001));
- if(len>0.35){int n=Samples==0?16:24;float3 sum=col;float weight=1;
+ if(len>0.35){int n=Samples==0?8:16;float3 sum=col;float weight=1;
  [loop] for(int i=0;i<n;i++){float t=(float(i)+0.5)/float(n)-0.5;float2 p=saturate(uv+delta*t);float2 mv=motion(p);float w=lerp(1.0,exp(-length(mv-v)*32.0),Rejection);sum+=scene(p)*w;weight+=w;}col=sum/weight;}
  }
  if(Bloom>0){float3 glow=0;[unroll]for(int j=0;j<8;j++){float a=6.2831853*float(j)/8.0;float2 o=float2(cos(a),sin(a))*px*BloomRadius;float3 c=scene(uv+o);glow+=max(c-BloomThreshold,0.0);}col+=glow*(Bloom/8.0);}
