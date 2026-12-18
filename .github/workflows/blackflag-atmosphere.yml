@@ -1,4 +1,4 @@
-name: Black Flag Resynced Atmosphere v0.4 EXP
+name: Black Flag Resynced Atmosphere v0.5 EXP
 on:
   push:
     branches: [main]
@@ -44,7 +44,7 @@ jobs:
           Copy-Item blackflag-atmosphere/README.md package/
       - uses: actions/upload-artifact@v4
         with:
-          name: BlackFlagResynced-NativeEffects-v0.4-EXP
+          name: BlackFlagResynced-NativeEffects-v0.5-EXP
           path: package/
           if-no-files-found: error
 
@@ -83,7 +83,7 @@ jobs:
           Copy-Item renodx-src/LICENSE color-package/RenoDX-LICENSE.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: BlackFlagResynced-Color-v0.4-EXP
+          name: BlackFlagResynced-Color-v0.5-EXP
           path: color-package/
           if-no-files-found: error
   combined:
@@ -92,11 +92,11 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          pattern: BlackFlagResynced-*-v0.4-EXP
+          pattern: BlackFlagResynced-*-v0.5-EXP
           path: package/
           merge-multiple: true
       - uses: actions/upload-artifact@v4
         with:
-          name: BlackFlagResynced-Atmosphere-v0.4-EXPERIMENTAL
+          name: BlackFlagResynced-Atmosphere-v0.5-EXPERIMENTAL
           path: package/
           if-no-files-found: error
