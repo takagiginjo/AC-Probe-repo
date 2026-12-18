@@ -35,7 +35,8 @@ constexpr int ao_step_values[] = {4,6,8,12};
 constexpr const char* ao_quality_names[] = {"Performance", "Native", "High", "Ultra"};
 constexpr int radius_count = 7, quality_count = 4;
 constexpr int native_radius = 2, native_quality = 1;
-constexpr int render_slots = radius_count * quality_count;
+constexpr int render_base_slots = radius_count * quality_count;
+constexpr int render_slots = render_base_slots * 3;
 constexpr int blur_slots = steps * steps;
 constexpr int alternate_modes = 7, shadow_modes = 12, shadow_slots = steps * shadow_modes;
 constexpr int near_ao_values[] = {0,25,50,100};
@@ -80,7 +81,7 @@ struct Variants {
 std::mutex state_mutex, log_mutex, dxc_mutex;
 std::unordered_map<uint64_t, Variants> variants;
 std::atomic<int> selected[setting_count] = {3,6,4,4,4};
-std::atomic<int> ao_radius{native_radius}, ao_quality{native_quality};
+std::atomic<int> ao_radius{native_radius}, ao_quality{native_quality}, ao_material{0};
 std::atomic<int> object_blur{6}, shadow_mode{0}, near_ao{0};
 std::atomic<bool> enabled{false};
 std::atomic<unsigned> matches[kind_count]{}, ready_count[kind_count]{}, binds_count[kind_count]{};
@@ -152,6 +153,8 @@ std::string hex_float(float x) {
 bool patch_gtao_render(int slot, std::string &ir) {
     if (slot < 0 || slot >= render_slots ||
         ir.find("GTAORender_cbuffer") == std::string::npos) return false;
+    const int material_mode = slot / render_base_slots;
+    slot %= render_base_slots;
     const int radius_idx = slot / quality_count;
     const int quality_idx = slot % quality_count;
     const float radius = ao_radius_values[radius_idx] / 100.0f;
@@ -164,6 +167,28 @@ bool patch_gtao_render(int slot, std::string &ir) {
     // Scaling falloff start and inverse slope together preserves attenuation
     // as a function of normalized distance.
     if (ir.find("%165 = fmul fast float %164, 0x3FC5555560000000") != std::string::npos) {
+        if (material_mode) {
+            // Captured variant A: full-resolution normal alpha is the native material index.
+            // Compare receiver and each bounded half-resolution depth tap. Scale only
+            // positive horizon increments, never the existing accumulated horizon.
+            auto tap = [&](const char *tag, const char *x, const char *y, const char *base, const char *candidate, const char *out) {
+                const std::string p = std::string("%acbf_") + tag;
+                const std::string old = std::string(out) + " = call float @dx.op.binary.f32(i32 35, float " + base + ", float " + candidate + ")";
+                std::string code = p+"_x = shl i32 "+x+", 1\n  "+p+"_y = shl i32 "+y+", 1\n  ";
+                code += p+"_tex = call %dx.types.ResRet.f32 @dx.op.textureLoad.f32(i32 66, %dx.types.Handle %2, i32 0, i32 "+p+"_x, i32 "+p+"_y, i32 undef, i32 undef, i32 undef, i32 undef)\n  ";
+                code += p+"_alpha = extractvalue %dx.types.ResRet.f32 "+p+"_tex, 3\n  ";
+                code += p+"_center = extractvalue %dx.types.ResRet.f32 %23, 3\n  ";
+                code += p+"_same = fcmp oeq float "+p+"_alpha, "+p+"_center\n  ";
+                code += p+"_gain = select i1 "+p+"_same, float "+hex_float(material_mode == 2 ? 1.25f : 1.0f)+", float 5.000000e-01\n  ";
+                code += p+"_delta = fsub fast float "+candidate+", "+base+"\n  ";
+                code += p+"_scaled = fmul fast float "+p+"_delta, "+p+"_gain\n  ";
+                code += p+"_horizon = fadd fast float "+base+", "+p+"_scaled\n  ";
+                code += std::string(out)+" = call float @dx.op.binary.f32(i32 35, float "+base+", float "+p+"_horizon)";
+                return once(ir, old, code);
+            };
+            if (!tap("ma","%232","%233","%210","%281","%282") ||
+                !tap("mb","%224","%225","%211","%325","%326")) return false;
+        }
         return once(ir, "%165 = fmul fast float %164, 0x3FC5555560000000",
             "%165 = fmul fast float %164, " + hex_float(radius / samples)) &&
             once(ir, "%330 = icmp eq i32 %329, 6",
@@ -181,6 +206,7 @@ bool patch_gtao_render(int slot, std::string &ir) {
             "%acbf_ao_slope_b = fmul fast float %155, " + hex_float(1.0f/radius) +
             "\n  %322 = fmul fast float %321, %acbf_ao_slope_b");
     }
+    if (material_mode) return false; // variant B not captured; retain baseline variants
     return once(ir, "%173 = fmul fast float %172, 0x3FC5555560000000",
         "%173 = fmul fast float %172, " + hex_float(radius / samples)) &&
         once(ir, "%338 = icmp eq i32 %337, 6",
@@ -462,13 +488,14 @@ void on_bind(command_list *c, pipeline_stage stages, pipeline original) {
         const auto required = kind == Kind::cas ? pipeline_stage::pixel_shader : pipeline_stage::compute_shader;
         if (!(static_cast<unsigned>(stages) & static_cast<unsigned>(required))) return;
         int step;
-        if (kind == Kind::gtao_render) step = ao_radius.load() * quality_count + ao_quality.load();
+        if (kind == Kind::gtao_render) step = ao_material.load() * render_base_slots + ao_radius.load() * quality_count + ao_quality.load();
         else if (kind == Kind::mb) step = selected[index(kind)].load() * steps + object_blur.load();
         else if (kind == Kind::shadow) step = shadow_mode.load() * steps + selected[index(kind)].load();
         else if (kind == Kind::gtao) step = near_ao.load() * steps + selected[index(kind)].load();
         else step = selected[index(kind)].load();
         if (step < 0 || step >= slot_count(kind) || step == native_slot(kind)) return;
         replacement = it->second.p[step];
+        if (!replacement.handle && kind == Kind::gtao_render) replacement = it->second.p[step % render_base_slots];
     }
     if (!replacement.handle || replacement.handle == original.handle) return;
     InternalScope guard;
@@ -508,6 +535,8 @@ void save() {
     WritePrivateProfileStringW(L"Atmosphere", L"GTAORadiusPercent", buf, ini.c_str());
     swprintf_s(buf, L"%d", ao_step_values[ao_quality.load()]);
     WritePrivateProfileStringW(L"Atmosphere", L"GTAORadialSteps", buf, ini.c_str());
+    swprintf_s(buf, L"%d", ao_material.load());
+    WritePrivateProfileStringW(L"Atmosphere", L"GTAOMaterialMode", buf, ini.c_str());
 }
 void overlay(effect_runtime *) {
     bool en = enabled.load();
@@ -547,6 +576,10 @@ void overlay(effect_runtime *) {
     if (ImGui::SliderInt("##ao_radius", &radius, 0, radius_count-1, "")) {
         ao_radius.store(radius); save();
     }
+    int mat = ao_material.load();
+    const char *modes[] = {"Native", "Cross-material 50%", "Cross-material 50% + same-material 125%"};
+    if (ImGui::Combo("Material-aware GTAO (EXP)", &mat, modes, 3)) { ao_material.store(mat); save(); }
+    ImGui::TextWrapped("Tests all material boundaries, not Edward exclusively. Extra normal texture taps cost GPU time. Captured generator A only.");
     ImGui::Text("Sampling: %s (%d steps per side, up to %d depth taps)", ao_quality_names[quality],
         ao_step_values[quality], ao_step_values[quality]*8);
     if (ImGui::SliderInt("##ao_quality", &quality, 0, quality_count-1, "")) {
@@ -559,7 +592,7 @@ void overlay(effect_runtime *) {
     if (ImGui::Button("Restore vanilla")) {
         for (auto &v : selected) v.store(native_step);
         object_blur.store(native_step); shadow_mode.store(0); near_ao.store(0);
-        ao_radius.store(native_radius); ao_quality.store(native_quality);
+        ao_radius.store(native_radius); ao_quality.store(native_quality); ao_material.store(0);
         enabled.store(false);
         save();
     }
@@ -567,7 +600,7 @@ void overlay(effect_runtime *) {
     if (ImGui::Button("Suggested values")) {
         selected[0].store(3); selected[1].store(6); selected[2].store(4); selected[3].store(6); selected[4].store(0);
         object_blur.store(6); shadow_mode.store(0); near_ao.store(0);
-        ao_radius.store(native_radius); ao_quality.store(native_quality);
+        ao_radius.store(native_radius); ao_quality.store(native_quality); ao_material.store(0);
         enabled.store(true); save();
     }
     ImGui::TextWrapped("100% = original. Camera/per-object blur scales the combined native vector via native object-motion classification, preserving cancellation and temporal-upscaler vectors. GTAO strength adjusts filtered ambient visibility; generator radius and radial sampling are independent. Contact shadows remain separate. CAS 0% copies the source pixel; it does not alter DLSS. Only exact captured shaders are patched.");
@@ -614,7 +647,9 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
         const int quality = static_cast<int>(GetPrivateProfileIntW(L"Atmosphere", L"GTAORadialSteps", 6, ini.c_str()));
         for (int i=0;i<radius_count;++i) if (ao_radius_values[i] == radius) ao_radius.store(i);
         for (int i=0;i<quality_count;++i) if (ao_step_values[i] == quality) ao_quality.store(i);
-        log("Black Flag Resynced Atmosphere v0.6 EXP");
+        const int mat = static_cast<int>(GetPrivateProfileIntW(L"Atmosphere", L"GTAOMaterialMode", 0, ini.c_str()));
+        if (mat >= 0 && mat < 3) ao_material.store(mat);
+        log("Black Flag Resynced Atmosphere v0.7 EXP");
         reshade::register_event<addon_event::init_pipeline>(on_pipeline);
         reshade::register_event<addon_event::bind_pipeline>(on_bind);
         reshade::register_event<addon_event::destroy_pipeline>(on_destroy);
