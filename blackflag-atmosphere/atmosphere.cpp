@@ -25,11 +25,18 @@ constexpr uint64_t fog_hash = 0x4bf37c2ae27a46d7ull;
 constexpr uint64_t mb_hash_a = 0x4b1c2a2ee6a74632ull, mb_hash_b = 0x61554001957af629ull;
 constexpr uint64_t shadow_hash = 0xbdcd2e89fad9f930ull;
 constexpr uint64_t gtao_hash_a = 0x6d87ff503cc5b599ull, gtao_hash_b = 0xc10abb39eb70a2caull;
+constexpr uint64_t gtao_render_hash_a = 0x6892e5355f0387e9ull, gtao_render_hash_b = 0xd6e73a7d78d4e37dull;
 constexpr uint64_t cas_hash = 0x95dca1c53efa3285ull;
 constexpr int steps = 9, native_step = 4;
-enum class Kind { fog, mb, shadow, gtao, cas };
-constexpr int kind_count = 5;
-constexpr int percentages[kind_count][steps] = {
+enum class Kind { fog, mb, shadow, gtao, cas, gtao_render };
+constexpr int setting_count = 5, kind_count = 6;
+constexpr int ao_radius_values[] = {50,75,100,125,150,175,200};
+constexpr int ao_step_values[] = {4,6,8,12};
+constexpr const char* ao_quality_names[] = {"Performance", "Native", "High", "Ultra"};
+constexpr int radius_count = 7, quality_count = 4;
+constexpr int native_radius = 2, native_quality = 1;
+constexpr int render_slots = radius_count * quality_count;
+constexpr int percentages[setting_count][steps] = {
     {0,25,50,75,100,125,150,175,200},
     {0,25,50,75,100,150,200,250,300},
     {0,25,50,75,100,125,150,175,200},
@@ -37,16 +44,19 @@ constexpr int percentages[kind_count][steps] = {
     {0,25,50,75,100,100,100,100,100}
 };
 int max_step(Kind k) { return k == Kind::cas ? native_step : steps-1; }
-constexpr const char *names[] = {"Fog", "Native vector blur", "Contact shadows", "Native GTAO", "Native CAS sharpening"};
+int native_slot(Kind k) { return k == Kind::gtao_render ? native_radius * quality_count + native_quality : native_step; }
+int slot_count(Kind k) { return k == Kind::gtao_render ? render_slots : max_step(k)+1; }
+constexpr const char *names[] = {"Fog", "Native vector blur", "Contact shadows", "Native GTAO", "Native CAS sharpening", "GTAO generator"};
 constexpr const wchar_t *keys[] = {L"FogPercent",L"MotionBlurPercent",L"ContactShadowPercent",L"GTAOPercent",L"SharpenPercent"};
 int index(Kind k) { return static_cast<int>(k); }
 struct Variants {
     Kind kind;
-    std::array<pipeline, steps> p{};
+    std::array<pipeline, render_slots> p{};
 };
 std::mutex state_mutex, log_mutex, dxc_mutex;
 std::unordered_map<uint64_t, Variants> variants;
-std::atomic<int> selected[kind_count] = {3,6,4,4,4};
+std::atomic<int> selected[setting_count] = {3,6,4,4,4};
+std::atomic<int> ao_radius{native_radius}, ao_quality{native_quality};
 std::atomic<bool> enabled{false};
 std::atomic<unsigned> matches[kind_count]{}, ready_count[kind_count]{}, binds_count[kind_count]{};
 thread_local bool internal = false;
@@ -114,7 +124,57 @@ std::string hex_float(float x) {
     snprintf(buf, sizeof(buf), "0x%016llX", static_cast<unsigned long long>(bits));
     return buf;
 }
+bool patch_gtao_render(int slot, std::string &ir) {
+    if (slot < 0 || slot >= render_slots ||
+        ir.find("GTAORender_cbuffer") == std::string::npos) return false;
+    const int radius_idx = slot / quality_count;
+    const int quality_idx = slot % quality_count;
+    const float radius = ao_radius_values[radius_idx] / 100.0f;
+    const int samples = ao_step_values[quality_idx];
+    // Four native slices, two sides per slice. Only change radial sample
+    // count and spacing, so every preset reaches the same scaled radius.
+    // Two captured generator variants differ in numeric SSA names.
+    // Native projected-radius clamping precedes the chosen scale. Bounds checks,
+    // depth/normal decode, direction jitter and final packing are preserved.
+    // Scaling falloff start and inverse slope together preserves attenuation
+    // as a function of normalized distance.
+    if (ir.find("%165 = fmul fast float %164, 0x3FC5555560000000") != std::string::npos) {
+        return once(ir, "%165 = fmul fast float %164, 0x3FC5555560000000",
+            "%165 = fmul fast float %164, " + hex_float(radius / samples)) &&
+            once(ir, "%330 = icmp eq i32 %329, 6",
+            "%330 = icmp eq i32 %329, " + std::to_string(samples)) &&
+            once(ir, "%277 = fsub fast float %272, %276",
+            "%acbf_ao_start_a = fmul fast float %276, " + hex_float(radius) +
+            "\n  %277 = fsub fast float %272, %acbf_ao_start_a") &&
+            once(ir, "%321 = fsub fast float %316, %320",
+            "%acbf_ao_start_b = fmul fast float %320, " + hex_float(radius) +
+            "\n  %321 = fsub fast float %316, %acbf_ao_start_b") &&
+            once(ir, "%278 = fmul fast float %277, %155",
+            "%acbf_ao_slope = fmul fast float %155, " + hex_float(1.0f/radius) +
+            "\n  %278 = fmul fast float %277, %acbf_ao_slope") &&
+            once(ir, "%322 = fmul fast float %321, %155",
+            "%acbf_ao_slope_b = fmul fast float %155, " + hex_float(1.0f/radius) +
+            "\n  %322 = fmul fast float %321, %acbf_ao_slope_b");
+    }
+    return once(ir, "%173 = fmul fast float %172, 0x3FC5555560000000",
+        "%173 = fmul fast float %172, " + hex_float(radius / samples)) &&
+        once(ir, "%338 = icmp eq i32 %337, 6",
+        "%338 = icmp eq i32 %337, " + std::to_string(samples)) &&
+        once(ir, "%285 = fsub fast float %280, %284",
+        "%acbf_ao_start_a = fmul fast float %284, " + hex_float(radius) +
+        "\n  %285 = fsub fast float %280, %acbf_ao_start_a") &&
+        once(ir, "%329 = fsub fast float %324, %328",
+        "%acbf_ao_start_b = fmul fast float %328, " + hex_float(radius) +
+        "\n  %329 = fsub fast float %324, %acbf_ao_start_b") &&
+        once(ir, "%286 = fmul fast float %285, %163",
+        "%acbf_ao_slope = fmul fast float %163, " + hex_float(1.0f/radius) +
+        "\n  %286 = fmul fast float %285, %acbf_ao_slope") &&
+        once(ir, "%330 = fmul fast float %329, %163",
+        "%acbf_ao_slope_b = fmul fast float %163, " + hex_float(1.0f/radius) +
+        "\n  %330 = fmul fast float %329, %acbf_ao_slope_b");
+}
 bool patch(Kind kind, int step, std::string &ir) {
+    if (kind == Kind::gtao_render) return patch_gtao_render(step, ir);
     if (kind == Kind::fog) {
         if (ir.find("@CS_IntegrateScattering(") == std::string::npos) return false;
         // Scale the extinction exponent, which influences both transmittance and
@@ -224,13 +284,14 @@ void on_pipeline(device *d, pipeline_layout layout, uint32_t n, const pipeline_s
         if (!shader.code || !shader.code_size) continue;
         // Byte size prefilter avoids hashing unrelated compute pipelines.
         if (pixel && shader.code_size != 4208) continue;
-        if (compute && shader.code_size != 5024 && shader.code_size != 7824 && shader.code_size != 7860 && shader.code_size != 23204 && shader.code_size != 5120 && shader.code_size != 4416) continue;
+        if (compute && shader.code_size != 5024 && shader.code_size != 7824 && shader.code_size != 7860 && shader.code_size != 23204 && shader.code_size != 5120 && shader.code_size != 4416 && shader.code_size != 8656 && shader.code_size != 8968) continue;
         const uint64_t h = hash(shader.code, shader.code_size);
         Kind kind;
         if (h == fog_hash) kind = Kind::fog;
         else if (h == mb_hash_a || h == mb_hash_b) kind = Kind::mb;
         else if (h == shadow_hash) kind = Kind::shadow;
         else if (h == gtao_hash_a || h == gtao_hash_b) kind = Kind::gtao;
+        else if (h == gtao_render_hash_a || h == gtao_render_hash_b) kind = Kind::gtao_render;
         else if (pixel && h == cas_hash) kind = Kind::cas;
         else continue;
         if ((kind == Kind::cas) != pixel) continue;
@@ -238,15 +299,15 @@ void on_pipeline(device *d, pipeline_layout layout, uint32_t n, const pipeline_s
         ++matches[k];
         log("MATCH", names[k]);
         Variants v{kind};
-        v.p[native_step] = original;
+        v.p[native_slot(kind)] = original;
         std::string ir;
         InternalScope guard;
         {
             std::lock_guard<std::mutex> lock(dxc_mutex);
             if (!disassemble(shader, ir)) return;
         }
-        for (int step = 0; step <= max_step(kind); ++step) {
-            if (step == native_step) continue;
+        for (int step = 0; step < slot_count(kind); ++step) {
+            if (step == native_slot(kind)) continue;
             std::string edited = ir;
             if (!patch(kind, step, edited)) {
                 log("PATCH", "Unexpected exact shader instruction layout; native retained"); break;
@@ -290,8 +351,10 @@ void on_bind(command_list *c, pipeline_stage stages, pipeline original) {
         kind = it->second.kind;
         const auto required = kind == Kind::cas ? pipeline_stage::pixel_shader : pipeline_stage::compute_shader;
         if (!(static_cast<unsigned>(stages) & static_cast<unsigned>(required))) return;
-        const int step = selected[index(kind)].load();
-        if (step < 0 || step > max_step(kind) || step == native_step) return;
+        const int step = kind == Kind::gtao_render
+            ? ao_radius.load() * quality_count + ao_quality.load()
+            : selected[index(kind)].load();
+        if (step < 0 || step >= slot_count(kind) || step == native_slot(kind)) return;
         replacement = it->second.p[step];
     }
     if (!replacement.handle || replacement.handle == original.handle) return;
@@ -310,21 +373,25 @@ void on_destroy(device *d, pipeline original) {
         variants.erase(it);
     }
     InternalScope guard;
-    for (int s = 0; s < steps; ++s) if (s != native_step && v.p[s].handle) d->destroy_pipeline(v.p[s]);
+    for (int s = 0; s < slot_count(v.kind); ++s) if (s != native_slot(v.kind) && v.p[s].handle) d->destroy_pipeline(v.p[s]);
 }
 void save() {
     wchar_t buf[32];
     swprintf_s(buf, L"%d", enabled.load() ? 1 : 0);
     WritePrivateProfileStringW(L"Atmosphere", L"Enabled", buf, ini.c_str());
-    for (int k = 0; k < kind_count; ++k) {
+    for (int k = 0; k < setting_count; ++k) {
         swprintf_s(buf, L"%d", percentages[k][selected[k].load()]);
         WritePrivateProfileStringW(L"Atmosphere", keys[k], buf, ini.c_str());
     }
+    swprintf_s(buf, L"%d", ao_radius_values[ao_radius.load()]);
+    WritePrivateProfileStringW(L"Atmosphere", L"GTAORadiusPercent", buf, ini.c_str());
+    swprintf_s(buf, L"%d", ao_step_values[ao_quality.load()]);
+    WritePrivateProfileStringW(L"Atmosphere", L"GTAORadialSteps", buf, ini.c_str());
 }
 void overlay(effect_runtime *) {
     bool en = enabled.load();
     if (ImGui::Checkbox("Enable native effects", &en)) { enabled.store(en); save(); }
-    for (int k = 0; k < kind_count; ++k) {
+    for (int k = 0; k < setting_count; ++k) {
         ImGui::PushID(k);
         int step = selected[k].load();
         ImGui::Text("%s: %d%%", names[k], percentages[k][step]);
@@ -335,17 +402,35 @@ void overlay(effect_runtime *) {
         ImGui::Text("Matches / variants / binds: %u / %u / %u", matches[k].load(), ready_count[k].load(), binds_count[k].load());
         ImGui::PopID();
     }
+    ImGui::Separator();
+    ImGui::Text("GTAO generator (experimental)");
+    int radius = ao_radius.load(), quality = ao_quality.load();
+    ImGui::Text("Radius: %d%%", ao_radius_values[radius]);
+    if (ImGui::SliderInt("##ao_radius", &radius, 0, radius_count-1, "")) {
+        ao_radius.store(radius); save();
+    }
+    ImGui::Text("Sampling: %s (%d steps per side, up to %d depth taps)", ao_quality_names[quality],
+        ao_step_values[quality], ao_step_values[quality]*8);
+    if (ImGui::SliderInt("##ao_quality", &quality, 0, quality_count-1, "")) {
+        ao_quality.store(quality); save();
+    }
+    const int generator_index = index(Kind::gtao_render);
+    ImGui::Text("Generator matches / variants / binds: %u / %u / %u",
+        matches[generator_index].load(), ready_count[generator_index].load(), binds_count[generator_index].load());
+    ImGui::TextWrapped("100% radius + Native sampling = original generator. Higher sampling costs GPU time. Allow temporal AO to settle.");
     if (ImGui::Button("Restore vanilla")) {
         for (auto &v : selected) v.store(native_step);
+        ao_radius.store(native_radius); ao_quality.store(native_quality);
         enabled.store(false);
         save();
     }
     ImGui::SameLine();
     if (ImGui::Button("Suggested values")) {
         selected[0].store(3); selected[1].store(6); selected[2].store(4); selected[3].store(6); selected[4].store(0);
+        ao_radius.store(native_radius); ao_quality.store(native_quality);
         enabled.store(true); save();
     }
-    ImGui::TextWrapped("100% = original. Blur boosts the native camera and object blur vectors, not temporal-upscaler motion vectors. GTAO adjusts filtered ambient visibility only. Contact shadows remain separate. CAS 0% copies the source pixel; it does not alter DLSS. Only exact captured shaders are patched.");
+    ImGui::TextWrapped("100% = original. Blur boosts the native camera and object blur vectors, not temporal-upscaler motion vectors. GTAO strength adjusts filtered ambient visibility; generator radius and radial sampling are independent. Contact shadows remain separate. CAS 0% copies the source pixel; it does not alter DLSS. Only exact captured shaders are patched.");
 }
 }
 BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
@@ -361,8 +446,8 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
         ini = folder + L"BlackFlagAtmosphere.ini";
         logfile = _wfopen((folder + L"BlackFlagAtmosphere.log").c_str(), L"w");
         enabled.store(GetPrivateProfileIntW(L"Atmosphere", L"Enabled", 0, ini.c_str()) != 0);
-        const int defaults[kind_count] = {75,200,100,100,100};
-        for (int k = 0; k < kind_count; ++k) {
+        const int defaults[setting_count] = {75,200,100,100,100};
+        for (int k = 0; k < setting_count; ++k) {
             const int value = static_cast<int>(GetPrivateProfileIntW(L"Atmosphere", keys[k], defaults[k], ini.c_str()));
             int closest = native_step;
             for (int i = 0; i <= max_step(static_cast<Kind>(k)); ++i) {
@@ -370,7 +455,11 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
             }
             selected[k].store(closest);
         }
-        log("Black Flag Resynced Atmosphere v0.3 EXP");
+        const int radius = static_cast<int>(GetPrivateProfileIntW(L"Atmosphere", L"GTAORadiusPercent", 100, ini.c_str()));
+        const int quality = static_cast<int>(GetPrivateProfileIntW(L"Atmosphere", L"GTAORadialSteps", 6, ini.c_str()));
+        for (int i=0;i<radius_count;++i) if (ao_radius_values[i] == radius) ao_radius.store(i);
+        for (int i=0;i<quality_count;++i) if (ao_step_values[i] == quality) ao_quality.store(i);
+        log("Black Flag Resynced Atmosphere v0.4 EXP");
         reshade::register_event<addon_event::init_pipeline>(on_pipeline);
         reshade::register_event<addon_event::bind_pipeline>(on_bind);
         reshade::register_event<addon_event::destroy_pipeline>(on_destroy);
