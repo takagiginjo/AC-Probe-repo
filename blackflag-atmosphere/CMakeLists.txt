@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.20)
+project(BlackFlagAtmosphere LANGUAGES CXX)
+add_library(BlackFlagAtmosphere SHARED atmosphere.cpp)
+target_compile_features(BlackFlagAtmosphere PRIVATE cxx_std_17)
+target_compile_definitions(BlackFlagAtmosphere PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
+target_include_directories(BlackFlagAtmosphere PRIVATE deps/reshade/include deps/reshade/deps/imgui "${DXC_INCLUDE}")
+set_target_properties(BlackFlagAtmosphere PROPERTIES OUTPUT_NAME "00-ACBlackFlagResynced-Atmosphere" SUFFIX ".addon64")
