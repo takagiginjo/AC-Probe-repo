@@ -14,7 +14,7 @@
 using namespace reshade::api;
 #ifdef BLACKFLAG_RESYNCED_PROBE
 extern "C" __declspec(dllexport) const char *NAME="Black Flag Resynced DX12 Probe";
-static constexpr const char *probe_banner="Black Flag Resynced DX12 Probe v0.1 - motion/depth/post candidates";
+static constexpr const char *probe_banner="Black Flag Resynced DX12 Probe v0.2 - targeted AO bindings";
 #else
 extern "C" __declspec(dllexport) const char *NAME="Legion DX12 Probe";
 static constexpr const char *probe_banner="Legion DX12 Probe v0.4 lighting and post";
@@ -38,6 +38,14 @@ static size_t stored_bytes=0;
 static unsigned focus_lines=0;
 static unsigned post_lines=0;
 static std::unordered_set<uint64_t> post_seen,post_dumped;
+static bool ao_target(uint64_t h){
+#ifdef BLACKFLAG_RESYNCED_PROBE
+ return h==0xbdcd2e89fad9f930ull||h==0x6d87ff503cc5b599ull||h==0xc10abb39eb70a2caull||h==0x6892e5355f0387e9ull||h==0xd6e73a7d78d4e37dull;
+#else
+ return false;
+#endif
+}
+static std::unordered_set<uint64_t> ao_pipes,ao_dumped,ao_seen;
 static bool candidate(unsigned f){
 #ifdef BLACKFLAG_RESYNCED_PROBE
  // DXGI RG velocity formats plus commonly used depth/typeless views.
@@ -80,6 +88,7 @@ static void on_pipeline(device*d,pipeline_layout layout,uint32_t n,const pipelin
    auto h=hash(a[k].code,a[k].code_size);
    if(pipeline_lines++<12000)fprintf(logfile,"PIPE %llx layout=%llx %s hash=%016llx bytes=%zu\n",(unsigned long long)p.handle,(unsigned long long)layout.handle,cs?"CS":"PS",(unsigned long long)h,a[k].code_size);
    if(stored_bytes+a[k].code_size<=256ull*1024*1024){auto &list=bytecodes[p.handle];bool exists=false;for(auto &x:list)if(x.first==h)exists=true;if(!exists){auto *b=(const unsigned char*)a[k].code;list.push_back({h,std::vector<unsigned char>(b,b+a[k].code_size)});stored_bytes+=a[k].code_size;}}
+   if(ao_target(h)){ao_pipes.insert(p.handle);if(ao_dumped.insert(h).second){wchar_t name[96];swprintf(name,96,L"\\AO_%016llx.cso",(unsigned long long)h);FILE*f=_wfopen((dir+name).c_str(),L"wb");if(f){fwrite(a[k].code,1,a[k].code_size,f);fclose(f);}fprintf(logfile,"AO_SHADER pipe=%llx hash=%016llx layout=%llx\n",(unsigned long long)p.handle,(unsigned long long)h,(unsigned long long)layout.handle);}}
    if(dumps<64&&dumped.insert(h).second){wchar_t name[96];swprintf(name,96,L"\\%ls_%016llx.cso",cs?L"CS":L"PS",(unsigned long long)h);FILE*f=_wfopen((dir+name).c_str(),L"wb");if(f){size_t wrote=fwrite(a[k].code,1,a[k].code_size,f);fclose(f);if(wrote==a[k].code_size)++dumps;else fprintf(logfile,"DUMP_WRITE_FAILED %016llx\n",(unsigned long long)h);}else fprintf(logfile,"DUMP_OPEN_FAILED %016llx\n",(unsigned long long)h);}
   }
  }
@@ -92,7 +101,7 @@ static void on_layout(device*d,uint32_t n,const pipeline_layout_param*p,pipeline
  if(p[i].type==pipeline_layout_param_type::descriptor_table_with_flags)for(unsigned j=0;j<p[i].descriptor_table_with_flags.count;j++)add(p[i].descriptor_table_with_flags.ranges[j]);
  }}
 static void on_destroy_layout(device*d,pipeline_layout h){if(!dx(d))return;std::lock_guard<std::mutex> l(mx);layouts.erase(h.handle);}
-static void on_destroy_pipe(device*d,pipeline p){if(!dx(d))return;std::lock_guard<std::mutex> l(mx);auto i=bytecodes.find(p.handle);if(i!=bytecodes.end()){for(auto &x:i->second)stored_bytes-=x.second.size();bytecodes.erase(i);}}
+static void on_destroy_pipe(device*d,pipeline p){if(!dx(d))return;std::lock_guard<std::mutex> l(mx);ao_pipes.erase(p.handle);auto i=bytecodes.find(p.handle);if(i!=bytecodes.end()){for(auto &x:i->second)stored_bytes-=x.second.size();bytecodes.erase(i);}}
 
 static void on_destroy_list(command_list*c){std::lock_guard<std::mutex> l(mx);states.erase(c);}
 static void emit(command_list*c,resource_view v,const char*kind,unsigned slot){
@@ -128,13 +137,22 @@ static bool on_copy(device*d,uint32_t n,const descriptor_table_copy*a){
  }return false;
 }
 static void capture(command_list*c,bool compute,bool fullscreen=false){
- if(!dx(c->get_device()))return;std::lock_guard<std::mutex> l(mx);if(!active()||frame<120||(focus_lines>=8000&&post_lines>=6000))return;
+ if(!dx(c->get_device()))return;std::lock_guard<std::mutex> l(mx);if(!active())return;
  auto si=states.find(c);if(si==states.end())return;auto &st=si->second;auto p=compute?st.compute:st.pipe;if(!p)return;
+#ifdef BLACKFLAG_RESYNCED_PROBE
+ if(!compute||!ao_pipes.count(p)||frame%60!=0)return;
+#else
+ if(frame<120||(focus_lines>=8000&&post_lines>=6000))return;
+#endif
  struct Hit{Entry e;unsigned param,slot;};std::vector<Hit> hits;bool found=false;
  auto &tables=compute?st.compute_tables:st.graphics_tables;
  for(auto &t:tables){auto li=layouts.find(t.second.layout);if(li==layouts.end())continue;for(auto &r:li->second){if(r.param!=t.first)continue;descriptor_heap heap={0};uint32_t offset=0;if(!location(c->get_device(),t.second.table,r.binding,heap,offset))continue;auto hi=heaps.find(heap.handle);if(hi==heaps.end())continue;
  for(unsigned j=0;j<r.count;j++){auto it=hi->second.find(offset+j);if(it==hi->second.end()||!textures.count(it->second.res))continue;auto e=it->second;if(e.type!=r.type)continue;found|=candidate(e.fmt);hits.push_back({e,r.param,r.binding+j});}}}
  if(!compute)for(unsigned i=0;i<st.rt.size();i++){auto it=views.find(st.rt[i].handle);if(it==views.end()||!textures.count(it->second.res))continue;found|=candidate(it->second.fmt);hits.push_back({{it->second.res,it->second.fmt,99},999,i});}
+ #ifdef BLACKFLAG_RESYNCED_PROBE
+ for(auto &h:hits){auto t=textures.find(h.e.res);if(t==textures.end())continue;uint64_t key=p^(h.e.res*0x9e3779b97f4a7c15ull)^(uint64_t(h.param)<<40)^(uint64_t(h.slot)<<24)^(uint64_t(h.e.type)<<8);if(ao_seen.size()>=4096||!ao_seen.insert(key).second)continue;fprintf(logfile,"AO_BIND frame=%u pipe=%llx param=%u slot=%u type=%u res=%llx %ux%u fmt=%u\n",frame,(unsigned long long)p,h.param,h.slot,h.e.type,(unsigned long long)h.e.res,t->second.w,t->second.h,h.e.fmt);}
+ fflush(logfile);return;
+#endif
  bool hdr=false,output=false; for(auto &h:hits){auto t=textures.find(h.e.res);if(t==textures.end())continue;auto f=h.e.fmt;bool color=f==10||f==26||f==28||f==29||f==87||f==91;hdr|=(f==10||f==26||f==54);output|=color&&(h.e.type==3||h.e.type==99);}
  if((compute||fullscreen)&&hdr&&output&&post_lines<6000&&post_seen.insert(p).second){
   for(auto &h:hits){if(post_lines>=6000)break;auto t=textures.find(h.e.res);if(t==textures.end())continue;++post_lines;fprintf(logfile,"POST frame=%u pipe=%llx stage=%s param=%u slot=%u type=%u res=%llx %ux%u fmt=%u\\n",frame,(unsigned long long)p,compute?"CS":"PS",h.param,h.slot,h.e.type,(unsigned long long)h.e.res,t->second.w,t->second.h,h.e.fmt);}
