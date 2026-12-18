@@ -1,0 +1,49 @@
+name: Black Flag Resynced Atmosphere EXP
+on:
+  push:
+    branches: [main]
+    paths: ['blackflag-atmosphere/**', '.github/workflows/blackflag-atmosphere.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: ReShade SDK
+        run: |
+          git clone --depth 1 --branch v6.8.0 https://github.com/crosire/reshade.git blackflag-atmosphere/deps/reshade
+          git -C blackflag-atmosphere/deps/reshade submodule update --init --depth 1 deps/imgui
+      - name: Microsoft DXC SDK
+        shell: pwsh
+        run: |
+          $v = '1.8.2505.32'
+          Invoke-WebRequest "https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.dxc/$v/microsoft.direct3d.dxc.$v.nupkg" -OutFile dxc.zip
+          Expand-Archive dxc.zip dxc-sdk
+          $header = Get-ChildItem dxc-sdk -Recurse -Filter dxcapi.h | Select-Object -First 1
+          if (!$header) { throw 'DXC header missing' }
+          "DXC_INCLUDE=$($header.Directory.FullName)" >> $env:GITHUB_ENV
+      - name: Build
+        shell: pwsh
+        run: |
+          cmake -S blackflag-atmosphere -B build-atmosphere -A x64 "-DDXC_INCLUDE=$env:DXC_INCLUDE"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cmake --build build-atmosphere --config Release
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force package/BlackFlagAtmosphere-DXC | Out-Null
+          Copy-Item build-atmosphere/Release/*.addon64 package/
+          foreach ($name in 'dxcompiler.dll','dxil.dll') {
+            $dll = Get-ChildItem dxc-sdk -Recurse -Filter $name | Where-Object FullName -Match '[/\\]x64[/\\]' | Select-Object -First 1
+            if (!$dll) { throw "Missing x64 $name" }
+            Copy-Item $dll.FullName package/BlackFlagAtmosphere-DXC/
+          }
+          Get-ChildItem dxc-sdk -Recurse -File | Where-Object Name -Match 'license|notice|thirdparty' | ForEach-Object { Copy-Item $_.FullName package/BlackFlagAtmosphere-DXC/ -Force }
+          Copy-Item blackflag-atmosphere/README.md package/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BlackFlagResynced-Atmosphere-v0.1-EXP
+          path: package/
+          if-no-files-found: error
