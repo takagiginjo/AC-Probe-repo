@@ -37,9 +37,19 @@ constexpr int radius_count = 7, quality_count = 4;
 constexpr int native_radius = 2, native_quality = 1;
 constexpr int render_slots = radius_count * quality_count;
 constexpr int blur_slots = steps * steps;
-constexpr int shadow_modes = 7, shadow_slots = steps * shadow_modes;
-constexpr int max_slots = blur_slots;
-constexpr const char *shadow_mode_names[] = { "Native material selection", "Alternate: material class 0", "Alternate: material class 1", "Alternate: material class 2", "Alternate: material class 3", "Alternate: material class 4", "Alternate: all eligible materials" };
+constexpr int alternate_modes = 7, shadow_modes = 12, shadow_slots = steps * shadow_modes;
+constexpr int near_ao_values[] = {0,25,50,100};
+constexpr int near_ao_count = 4, gtao_slots = steps * near_ao_count;
+constexpr int max_slots = shadow_slots > blur_slots ? shadow_slots : blur_slots;
+static_assert(max_slots >= render_slots && max_slots >= gtao_slots);
+constexpr const char *shadow_mode_names[] = {
+    "Native material selection",
+    "Alternate: material class 0", "Alternate: material class 1", "Alternate: material class 2",
+    "Alternate: material class 3", "Alternate: material class 4", "Alternate: all eligible materials",
+    "Enable excluded receivers: class 0", "Enable excluded receivers: class 1",
+    "Enable excluded receivers: class 2", "Enable excluded receivers: class 3",
+    "Enable excluded receivers: class 4"
+};
 constexpr int percentages[setting_count][steps] = {
     {0,25,50,75,100,125,150,175,200},
     {0,25,50,75,100,150,200,250,300},
@@ -56,6 +66,7 @@ int native_slot(Kind k) {
 int slot_count(Kind k) {
     if (k == Kind::mb) return blur_slots;
     if (k == Kind::shadow) return shadow_slots;
+    if (k == Kind::gtao) return gtao_slots;
     if (k == Kind::gtao_render) return render_slots;
     return max_step(k)+1;
 }
@@ -70,7 +81,7 @@ std::mutex state_mutex, log_mutex, dxc_mutex;
 std::unordered_map<uint64_t, Variants> variants;
 std::atomic<int> selected[setting_count] = {3,6,4,4,4};
 std::atomic<int> ao_radius{native_radius}, ao_quality{native_quality};
-std::atomic<int> object_blur{6}, shadow_mode{0};
+std::atomic<int> object_blur{6}, shadow_mode{0}, near_ao{0};
 std::atomic<bool> enabled{false};
 std::atomic<unsigned> matches[kind_count]{}, ready_count[kind_count]{}, binds_count[kind_count]{};
 thread_local bool internal = false;
@@ -210,28 +221,22 @@ bool patch(Kind kind, int step, std::string &ir) {
             "\n  %303 = fmul fast float %271, %acbf_mb_gain") &&
             once(ir, "%304 = fmul fast float %272, %302",
             "%304 = fmul fast float %272, %acbf_mb_gain");
-        // Native camera reference is %106/%108, total is %266/%267.
-        // %117 is the packed velocity branch; the other branch is a
-        // camera-only reprojection, so its object residual is zero.
-        // V_out = camera*cam + (total-camera)*obj. Keep the engine's
-        // native classification, shutter, limit, deadzone and tile chain.
+        // Do not re-add separately scaled vectors: a tracked player's
+        // object/camera cancellation must remain intact. Native residual
+        // magnitude classification %288 is already saturated. Unlike %297
+        // it does not suppress object classification at high total speed.
+        // The alternative reprojection branch is camera-only.
+        // Scale only the native combined vector, preserving its direction
+        // and exactly stationary pixels regardless of unequal user gains.
         return once(ir, "%303 = fmul fast float %271, %302",
-            "%acbf_cam_x = select i1 %117, float %106, float %266\n  "
-            "%acbf_cam_y = select i1 %117, float %108, float %267\n  "
-            "%acbf_obj_x = fsub fast float %266, %acbf_cam_x\n  "
-            "%acbf_obj_y = fsub fast float %267, %acbf_cam_y\n  "
-            "%acbf_cx = fmul fast float %acbf_cam_x, " + hex_float(cam) + "\n  "
-            "%acbf_cy = fmul fast float %acbf_cam_y, " + hex_float(cam) + "\n  "
-            "%acbf_ox = fmul fast float %acbf_obj_x, " + hex_float(obj) + "\n  "
-            "%acbf_oy = fmul fast float %acbf_obj_y, " + hex_float(obj) + "\n  "
-            "%acbf_vx = fadd fast float %acbf_cx, %acbf_ox\n  "
-            "%acbf_vy = fadd fast float %acbf_cy, %acbf_oy\n  "
-            "%acbf_px = fmul fast float %269, %acbf_vx\n  "
-            "%acbf_py = fmul fast float %270, %acbf_vy\n  "
-            "%303 = fmul fast float %acbf_px, %302") &&
-            once(ir, "%304 = fmul fast float %272, %302", "%304 = fmul fast float %acbf_py, %302");
+            "%acbf_object_weight = select i1 %117, float %288, float 0.000000e+00\n  "
+            "%acbf_weighted_delta = fmul fast float %acbf_object_weight, " + hex_float(obj-cam) + "\n  "
+            "%acbf_user_gain = fadd fast float %acbf_weighted_delta, " + hex_float(cam) + "\n  "
+            "%acbf_mb_gain = fmul fast float %302, %acbf_user_gain\n  "
+            "%303 = fmul fast float %271, %acbf_mb_gain") &&
+            once(ir, "%304 = fmul fast float %272, %302", "%304 = fmul fast float %272, %acbf_mb_gain");
     }
-    const int strength_step = kind == Kind::shadow ? step % steps : step;
+    const int strength_step = (kind == Kind::shadow || kind == Kind::gtao) ? step % steps : step;
     const float strength = percentages[index(kind)][strength_step] / 100.0f;
     if (kind == Kind::shadow) {
         if (ir.find("@CS_ScreenSpaceShadowBend(") == std::string::npos) return false;
@@ -240,9 +245,18 @@ bool patch(Kind kind, int step, std::string &ir) {
         // Material flag 0x10 chooses an alternative pair of generation
         // constants. Keep original eligibility, material decoding, light
         // facing, bounds and output packing. This is not proven cinematic.
-        if (mode != 0) {
+        if (mode >= alternate_modes) {
+            // Only remove the material-specific receiver exclusion for the
+            // selected class. Keep the original facing / transmission test,
+            // screen bounds, native depth sampling and all other materials.
+            // No claim yet that these classes correspond to clothing.
+            if (!once(ir, "%358 = icmp ne i32 %308, 0",
+                "%acbf_native_exclusion = icmp ne i32 %308, 0\n  "
+                "%acbf_other_receiver = icmp ne i32 %306, " + std::to_string(mode-alternate_modes) +
+                "\n  %358 = and i1 %acbf_native_exclusion, %acbf_other_receiver")) return false;
+        } else if (mode != 0) {
             std::string select_mode = "%acbf_shadow_default = icmp eq i32 %364, 0\n  ";
-            if (mode == shadow_modes-1) {
+            if (mode == alternate_modes-1) {
                 select_mode += "%365 = icmp ne i32 0, 0";
             } else {
                 select_mode += "%acbf_shadow_other_class = icmp ne i32 %306, " + std::to_string(mode-1) +
@@ -299,7 +313,32 @@ bool patch(Kind kind, int step, std::string &ir) {
                 "%acbf_gtao_scaled = fmul fast float %acbf_gtao_delta, " + hex_float(strength-1.0f) + "\n  "
                 "%acbf_gtao_final = fadd fast float " + value + ", %acbf_gtao_scaled\n  ";
         }
-        return once(ir, old, edit + "call void @dx.op.textureStore.f32(i32 67, %dx.types.Handle %1, i32 %4, i32 %5, i32 undef, float %acbf_gtao_final, float %acbf_gtao_final, float %acbf_gtao_final, float %acbf_gtao_final, i8 15)");
+        const int near = step / steps;
+        if (near < 0 || near >= near_ao_count) return false;
+        std::string result = "%acbf_gtao_final";
+        if (near != 0) {
+            // Both vertical filters decode packed center linear-view depth
+            // in %8. Add ambient-visibility detail only in the foreground,
+            // not direct sunlight and not a blanket screen contrast filter.
+            // Extra gain fades smoothly between 3 and 12 native depth units.
+            // Invalid/unoccluded pixels (visibility 1) remain unoccluded.
+            edit += "%acbf_foreground_depth = call float @dx.op.unary.f32(i32 6, float %8)\n  "
+                "%acbf_foreground_remain = fsub fast float 1.200000e+01, %acbf_foreground_depth\n  "
+                "%acbf_foreground_linear = fmul fast float %acbf_foreground_remain, " + hex_float(1.0f/9.0f) + "\n  "
+                "%acbf_foreground_t = call float @dx.op.unary.f32(i32 7, float %acbf_foreground_linear)\n  "
+                "%acbf_foreground_t2 = fmul fast float %acbf_foreground_t, %acbf_foreground_t\n  "
+                "%acbf_foreground_2t = fmul fast float %acbf_foreground_t, 2.000000e+00\n  "
+                "%acbf_foreground_curve = fsub fast float 3.000000e+00, %acbf_foreground_2t\n  "
+                "%acbf_foreground_weight = fmul fast float %acbf_foreground_t2, %acbf_foreground_curve\n  "
+                "%acbf_foreground_gain = fmul fast float %acbf_foreground_weight, " + hex_float(near_ao_values[near]/100.0f) + "\n  "
+                "%acbf_foreground_squared = fmul fast float %acbf_gtao_final, %acbf_gtao_final\n  "
+                "%acbf_foreground_delta = fsub fast float %acbf_foreground_squared, %acbf_gtao_final\n  "
+                "%acbf_foreground_scaled = fmul fast float %acbf_foreground_gain, %acbf_foreground_delta\n  "
+                "%acbf_foreground_sum = fadd fast float %acbf_gtao_final, %acbf_foreground_scaled\n  "
+                "%acbf_foreground_final = call float @dx.op.unary.f32(i32 7, float %acbf_foreground_sum)\n  ";
+            result = "%acbf_foreground_final";
+        }
+        return once(ir, old, edit + "call void @dx.op.textureStore.f32(i32 67, %dx.types.Handle %1, i32 %4, i32 %5, i32 undef, float " + result + ", float " + result + ", float " + result + ", float " + result + ", i8 15)");
     }
     if (kind == Kind::cas) {
         if (ir.find("ConstrastAdaptiveSharpenPass_cbuffer") == std::string::npos) return false;
@@ -426,6 +465,7 @@ void on_bind(command_list *c, pipeline_stage stages, pipeline original) {
         if (kind == Kind::gtao_render) step = ao_radius.load() * quality_count + ao_quality.load();
         else if (kind == Kind::mb) step = selected[index(kind)].load() * steps + object_blur.load();
         else if (kind == Kind::shadow) step = shadow_mode.load() * steps + selected[index(kind)].load();
+        else if (kind == Kind::gtao) step = near_ao.load() * steps + selected[index(kind)].load();
         else step = selected[index(kind)].load();
         if (step < 0 || step >= slot_count(kind) || step == native_slot(kind)) return;
         replacement = it->second.p[step];
@@ -460,6 +500,8 @@ void save() {
     WritePrivateProfileStringW(L"Atmosphere", L"CameraMotionBlurPercent", buf, ini.c_str());
     swprintf_s(buf, L"%d", percentages[index(Kind::mb)][object_blur.load()]);
     WritePrivateProfileStringW(L"Atmosphere", L"ObjectMotionBlurPercent", buf, ini.c_str());
+    swprintf_s(buf, L"%d", near_ao_values[near_ao.load()]);
+    WritePrivateProfileStringW(L"Atmosphere", L"GTAOForegroundDetailPercent", buf, ini.c_str());
     swprintf_s(buf, L"%d", shadow_mode.load());
     WritePrivateProfileStringW(L"Atmosphere", L"ContactShadowAlternateMode", buf, ini.c_str());
     swprintf_s(buf, L"%d", ao_radius_values[ao_radius.load()]);
@@ -482,12 +524,18 @@ void overlay(effect_runtime *) {
             int obj = object_blur.load();
             ImGui::Text("Per-object motion blur: %d%%", percentages[k][obj]);
             if (ImGui::SliderInt("##object_strength", &obj, 0, steps-1, "")) { object_blur.store(obj); save(); }
-            ImGui::TextWrapped("Equal settings preserve the old combined blur. Native shutter/limits still apply.");
+            ImGui::TextWrapped("Native total-vector direction is preserved, with camera/object classification weighting. Equal settings reproduce combined blur.");
         }
         if (k == index(Kind::shadow)) {
             int mode = shadow_mode.load();
-            if (ImGui::Combo("Alternate parameters (EXP)", &mode, shadow_mode_names, shadow_modes)) { shadow_mode.store(mode); save(); }
-            ImGui::TextWrapped("Unknown material mapping. Tests alternate native parameters on eligible surfaces; not confirmed character-only. Native is the safe baseline.");
+            if (ImGui::Combo("Contact shadow material experiment", &mode, shadow_mode_names, shadow_modes)) { shadow_mode.store(mode); save(); }
+            ImGui::TextWrapped("Alternate changes native parameters. Enable excluded receivers tests the material exclusion for ONE class, preserving facing and bounds. Unknown class mapping. Native is the safe baseline.");
+        }
+        if (k == index(Kind::gtao)) {
+            int n = near_ao.load();
+            ImGui::Text("Foreground ambient detail: %d%%", near_ao_values[n]);
+            if (ImGui::SliderInt("##near_ao", &n, 0, near_ao_count-1, "")) { near_ao.store(n); save(); }
+            ImGui::TextWrapped("Extra native AO contrast on nearby surfaces, fading with depth. Includes clothes and surroundings; not a character mask or bounced light.");
         }
         ImGui::Text("Matches / variants / binds: %u / %u / %u", matches[k].load(), ready_count[k].load(), binds_count[k].load());
         ImGui::PopID();
@@ -510,7 +558,7 @@ void overlay(effect_runtime *) {
     ImGui::TextWrapped("100% radius + Native sampling = original generator. Higher sampling costs GPU time. Allow temporal AO to settle.");
     if (ImGui::Button("Restore vanilla")) {
         for (auto &v : selected) v.store(native_step);
-        object_blur.store(native_step); shadow_mode.store(0);
+        object_blur.store(native_step); shadow_mode.store(0); near_ao.store(0);
         ao_radius.store(native_radius); ao_quality.store(native_quality);
         enabled.store(false);
         save();
@@ -518,11 +566,11 @@ void overlay(effect_runtime *) {
     ImGui::SameLine();
     if (ImGui::Button("Suggested values")) {
         selected[0].store(3); selected[1].store(6); selected[2].store(4); selected[3].store(6); selected[4].store(0);
-        object_blur.store(6); shadow_mode.store(0);
+        object_blur.store(6); shadow_mode.store(0); near_ao.store(0);
         ao_radius.store(native_radius); ao_quality.store(native_quality);
         enabled.store(true); save();
     }
-    ImGui::TextWrapped("100% = original. Camera and per-object blur scale the native camera reference and residual independently, not temporal-upscaler motion vectors. GTAO strength adjusts filtered ambient visibility; generator radius and radial sampling are independent. Contact shadows remain separate. CAS 0% copies the source pixel; it does not alter DLSS. Only exact captured shaders are patched.");
+    ImGui::TextWrapped("100% = original. Camera/per-object blur scales the combined native vector via native object-motion classification, preserving cancellation and temporal-upscaler vectors. GTAO strength adjusts filtered ambient visibility; generator radius and radial sampling are independent. Contact shadows remain separate. CAS 0% copies the source pixel; it does not alter DLSS. Only exact captured shaders are patched.");
 }
 }
 BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
@@ -558,13 +606,15 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
         };
         selected[mb_idx].store(read_blur(L"CameraMotionBlurPercent"));
         object_blur.store(read_blur(L"ObjectMotionBlurPercent"));
+        const int foreground = static_cast<int>(GetPrivateProfileIntW(L"Atmosphere", L"GTAOForegroundDetailPercent", 0, ini.c_str()));
+        for (int i=0;i<near_ao_count;++i) if (near_ao_values[i] == foreground) near_ao.store(i);
         const int alt = static_cast<int>(GetPrivateProfileIntW(L"Atmosphere", L"ContactShadowAlternateMode", 0, ini.c_str()));
         if (alt >= 0 && alt < shadow_modes) shadow_mode.store(alt);
         const int radius = static_cast<int>(GetPrivateProfileIntW(L"Atmosphere", L"GTAORadiusPercent", 100, ini.c_str()));
         const int quality = static_cast<int>(GetPrivateProfileIntW(L"Atmosphere", L"GTAORadialSteps", 6, ini.c_str()));
         for (int i=0;i<radius_count;++i) if (ao_radius_values[i] == radius) ao_radius.store(i);
         for (int i=0;i<quality_count;++i) if (ao_step_values[i] == quality) ao_quality.store(i);
-        log("Black Flag Resynced Atmosphere v0.5 EXP");
+        log("Black Flag Resynced Atmosphere v0.6 EXP");
         reshade::register_event<addon_event::init_pipeline>(on_pipeline);
         reshade::register_event<addon_event::bind_pipeline>(on_bind);
         reshade::register_event<addon_event::destroy_pipeline>(on_destroy);
