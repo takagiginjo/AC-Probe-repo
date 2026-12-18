@@ -107,14 +107,18 @@ float4 PS(float4 pos:SV_Position):SV_Target{
  if(len>.35){
  int n=samples>12?16:8;float3 sum=col;float weight=1;
  [loop]for(int i=0;i<n;i++){
- float2 p=saturate(uv+delta*((i+.5)/n-.5));
+ float t=(i+.5)/float(n)-.5;
+ float2 p=uv+delta*t;
+ if(any(p<0)||any(p>1))continue;
  float2 sd=displacement(motion(p),px);
+ if(!all(isfinite(sd)))continue;
  float mismatch=length((sd-delta)/px);
- // Compare actual capped screen-space motion, not raw engine-specific vector magnitude.
- // Smooth bounded rejection avoids the hard stationary silhouette ring.
- float tolerance=max(2.0,len*.30);
- float gate=1-smoothstep(tolerance,tolerance*3+1,mismatch);
- float w=lerp(1,gate,saturate(rejection));
+ // Adaptive confidence works independently of the legacy rejection slider.
+ float tolerance=1.5+.20*max(len,length(sd/px));
+ float adaptive=1-smoothstep(tolerance,3*tolerance,mismatch);
+ float legacyTolerance=max(2.0,len*.30);
+ float legacy=1-smoothstep(legacyTolerance,legacyTolerance*3+1,mismatch);
+ float w=adaptive*(1-.9*abs(t))*lerp(1,legacy,saturate(rejection));
  sum+=spectral(p,off)*w;weight+=w;
  }
  col=sum/weight;
@@ -216,7 +220,7 @@ static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::Tex
  if(ImGui::Button("Reset graphics"))settings=GraphicsSettings{};
  auto toggle=[](const char*name,float&v){bool b=v>.5;if(ImGui::Checkbox(name,&b))v=b?1.f:0.f;};
  toggle("Vector motion blur",settings.enabled_mb);int q=settings.samples>12?1:0;if(ImGui::Combo("Quality",&q,"Performance (8)\0Quality (16)\0"))settings.samples=q?16.f:8.f;
- ImGui::SliderFloat("Shutter speed",&settings.shutter,0,1);ImGui::SliderFloat("Vector scale",&settings.scale,0,2);ImGui::SliderFloat("Maximum pixels",&settings.maxpx,1,64);ImGui::SliderFloat("Velocity rejection",&settings.rejection,0,1);toggle("Flip Y",settings.flip);toggle("Velocity debug",settings.debug);
+ ImGui::SliderFloat("Shutter speed",&settings.shutter,0,1);ImGui::SliderFloat("Vector scale",&settings.scale,0,2);ImGui::SliderFloat("Maximum pixels",&settings.maxpx,1,64);ImGui::SliderFloat("Legacy velocity rejection",&settings.rejection,0,1);toggle("Flip Y",settings.flip);toggle("Velocity debug",settings.debug);
  ImGui::Separator();ImGui::SliderFloat("Soft bloom",&settings.bloom,0,2);ImGui::SliderFloat("Bloom threshold",&settings.threshold,0,1);ImGui::SliderFloat("Bloom radius",&settings.radius,1,20);ImGui::SliderFloat("Chromatic aberration",&settings.ca,0,3);ImGui::SliderFloat("Vignette",&settings.vignette,0,1);
  ImGui::SliderFloat("Exposure",&settings.exposure,-1,1);ImGui::SliderFloat("Contrast",&settings.contrast,.5,1.5);ImGui::SliderFloat("Saturation",&settings.saturation,0,2);ImGui::SliderFloat("Temperature",&settings.temperature,-1,1);
  ImGui::TextDisabled("No external FX; no capture hooks; 1080p scene-only experiment.");
