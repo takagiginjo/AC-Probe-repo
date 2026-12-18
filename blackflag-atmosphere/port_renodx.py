@@ -43,21 +43,44 @@ p = game / "PS_HDRLightingApply_0x0C178D3A.ps_6_0.hlsl"
 s = p.read_text()
 old = "  _20 = t0_space2.SampleLevel(s0_space99, float2(TEXCOORD.x, TEXCOORD.y), 0.0f);"
 s = replace_once(s, old, old + """
-  // Subtle radial dispersion sampled from the scene colour, before the
-  // native bloom/tonemap composition. Fade at the texture border.
+  // Guarded radial dispersion: retain the native center sample and only
+  // apply small finite chromatic residuals. Never replace entire channels
+  // from a neighbor (invalid pixels / packed regions caused green bands).
+  [branch]
   if (shader_injection.custom_ca > 0.f) {
     uint width, height;
     t0_space2.GetDimensions(width, height);
     float2 uv = TEXCOORD.xy;
-    float2 texel = 1.f / float2(width, height);
-    float2 radial = uv * 2.f - 1.f;
-    float radius_squared = saturate(dot(radial, radial) * 0.5f);
-    float2 border = min(uv, 1.f - uv);
-    float edge_fade = saturate(min(border.x / texel.x, border.y / texel.y) / 4.f);
-    float2 offset = radial * radius_squared * (2.f * shader_injection.custom_ca) * texel * edge_fade;
-    _20.r = t0_space2.SampleLevel(s0_space99, clamp(uv + offset, 0.5f * texel, 1.f - 0.5f * texel), 0.f).r;
-    _20.b = t0_space2.SampleLevel(s0_space99, clamp(uv - offset, 0.5f * texel, 1.f - 0.5f * texel), 0.f).b;
+    float3 center = _20.rgb;
+    if (width > 4 && height > 4 && all(isfinite(center)) &&
+        all(center >= 0.f) && all(uv > 0.f) && all(uv < 1.f)) {
+      float2 texel = 1.f / float2(width, height);
+      float2 radial = uv * 2.f - 1.f;
+      float radius_squared = saturate(dot(radial, radial) * 0.5f);
+      float2 border = min(uv, 1.f - uv);
+      float edge_fade = smoothstep(2.f, 6.f, min(border.x / texel.x, border.y / texel.y));
+      float2 offset = radial * radius_squared * (1.5f * saturate(shader_injection.custom_ca)) * texel * edge_fade;
+      float3 plus = t0_space2.SampleLevel(s0_space99, uv + offset, 0.f).rgb;
+      float3 minus = t0_space2.SampleLevel(s0_space99, uv - offset, 0.f).rgb;
+      if (all(isfinite(plus)) && all(isfinite(minus)) &&
+          all(plus >= 0.f) && all(minus >= 0.f)) {
+        float local_peak = max(max(center.r, max(center.g, center.b)), 0.0001f);
+        float3 diff_plus = abs(plus - center);
+        float3 diff_minus = abs(minus - center);
+        float disparity = max(max(diff_plus.r, max(diff_plus.g, diff_plus.b)),
+                              max(diff_minus.r, max(diff_minus.g, diff_minus.b))) / local_peak;
+        // Fade the effect at geometry/disocclusion and strong contrast edges.
+        float confidence = 1.f - smoothstep(0.20f, 0.75f, disparity);
+        float3 delta = float3(plus.r - center.r, 0.f, minus.b - center.b);
+        // Bound both channel changes even if a bad sample is finite. At most
+        // 20% of a channel plus a tiny local-luminance allowance, not a full
+        // replacement with a zero/invalid neighbor. This also stays HDR-safe.
+        float3 budget = center * 0.20f + local_peak * 0.01f;
+        _20.rgb = max(0.f, center + clamp(delta, -budget, budget) * confidence);
+      }
+    }
   }
+
 """)
 s = replace_once(s, "  if (!(cb0_space2_000x == 0.0f)) {", """  // 0% disables the native vignette, 100% preserves the exact exponent,
   // above 100% adds a modest exponent even when vanilla has no vignette.
@@ -105,7 +128,7 @@ new = [
     slider("ColorGradeExposure", "custom_exposure", 100, 200, "Color Grading", "Exposure (%)", "Scene-linear exposure before the native tone map."),
     *retained,
     slider("FxVignette", "custom_vignette", 100, 200, "Effects", "Native Vignette (%)", "0 = off, 100 = native, above 100 strengthens."),
-    slider("FxChromaticAberration", "custom_ca", 0, 100, "Effects", "Chromatic Aberration (%)", "Radial two-channel scene dispersion. 0 = off."),
+    slider("FxChromaticAberration", "custom_ca", 0, 100, "Effects", "Chromatic Aberration (%)", "Guarded radial dispersion with contrast rejection and bounded channel changes. 0 = off."),
     """    new renodx::utils::settings::Setting{
         .value_type = renodx::utils::settings::SettingValueType::BUTTON,
         .label = "Neutral / native",

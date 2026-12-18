@@ -18,22 +18,27 @@
 using namespace reshade::api;
 using Microsoft::WRL::ComPtr;
 extern "C" __declspec(dllexport) const char *NAME = "Black Flag Resynced Atmosphere";
-extern "C" __declspec(dllexport) const char *DESCRIPTION = "Native fog, vector motion blur and contact shadows for Black Flag Resynced 1.0.9.";
+extern "C" __declspec(dllexport) const char *DESCRIPTION = "Native fog, vector motion blur, contact shadows, GTAO and CAS for Black Flag Resynced 1.0.9.";
 
 namespace {
 constexpr uint64_t fog_hash = 0x4bf37c2ae27a46d7ull;
 constexpr uint64_t mb_hash_a = 0x4b1c2a2ee6a74632ull, mb_hash_b = 0x61554001957af629ull;
 constexpr uint64_t shadow_hash = 0xbdcd2e89fad9f930ull;
+constexpr uint64_t gtao_hash_a = 0x6d87ff503cc5b599ull, gtao_hash_b = 0xc10abb39eb70a2caull;
+constexpr uint64_t cas_hash = 0x95dca1c53efa3285ull;
 constexpr int steps = 9, native_step = 4;
-enum class Kind { fog, mb, shadow };
-constexpr int kind_count = 3;
+enum class Kind { fog, mb, shadow, gtao, cas };
+constexpr int kind_count = 5;
 constexpr int percentages[kind_count][steps] = {
     {0,25,50,75,100,125,150,175,200},
     {0,25,50,75,100,150,200,250,300},
-    {0,25,50,75,100,125,150,175,200}
+    {0,25,50,75,100,125,150,175,200},
+    {0,25,50,75,100,125,150,175,200},
+    {0,25,50,75,100,100,100,100,100}
 };
-constexpr const char *names[] = {"Fog", "Native vector blur", "Contact shadows"};
-constexpr const wchar_t *keys[] = {L"FogPercent",L"MotionBlurPercent",L"ContactShadowPercent"};
+int max_step(Kind k) { return k == Kind::cas ? native_step : steps-1; }
+constexpr const char *names[] = {"Fog", "Native vector blur", "Contact shadows", "Native GTAO", "Native CAS sharpening"};
+constexpr const wchar_t *keys[] = {L"FogPercent",L"MotionBlurPercent",L"ContactShadowPercent",L"GTAOPercent",L"SharpenPercent"};
 int index(Kind k) { return static_cast<int>(k); }
 struct Variants {
     Kind kind;
@@ -41,7 +46,7 @@ struct Variants {
 };
 std::mutex state_mutex, log_mutex, dxc_mutex;
 std::unordered_map<uint64_t, Variants> variants;
-std::atomic<int> selected[kind_count] = {3,6,4};
+std::atomic<int> selected[kind_count] = {3,6,4,4,4};
 std::atomic<bool> enabled{false};
 std::atomic<unsigned> matches[kind_count]{}, ready_count[kind_count]{}, binds_count[kind_count]{};
 thread_local bool internal = false;
@@ -143,6 +148,40 @@ bool patch(Kind kind, int step, std::string &ir) {
             "%acbf_visibility_clamped = call float @dx.op.unary.f32(i32 7, float %acbf_visibility)\n  "
             "%2126 = call float @dx.op.binary.f32(i32 36, float %acbf_visibility_clamped, float %2123)");
     }
+    if (kind == Kind::gtao) {
+        // Both final vertical GTAO filters write a normalized visibility
+        // texture; their invalid/background pixels use exactly 1 (unoccluded).
+        // Keep both filter stages, depth/normal weighting and ray generation.
+        // <=100% interpolate toward unoccluded; >100% interpolate toward
+        // squared visibility. This avoids crushing values via subtractive gain.
+        if (ir.find("GTAOSpatialFilterVertical_cbuffer") == std::string::npos) return false;
+        const std::string value = ir.find("float %321, float %321, float %321, float %321") != std::string::npos ? "%321" : "%193";
+        const std::string old = "call void @dx.op.textureStore.f32(i32 67, %dx.types.Handle %1, i32 %4, i32 %5, i32 undef, float " + value + ", float " + value + ", float " + value + ", float " + value + ", i8 15)";
+        std::string edit;
+        if (strength <= 1.0f) {
+            edit = "%acbf_gtao_dark = fsub fast float 1.000000e+00, " + value + "\n  "
+                "%acbf_gtao_scaled = fmul fast float %acbf_gtao_dark, " + hex_float(strength) + "\n  "
+                "%acbf_gtao_final = fsub fast float 1.000000e+00, %acbf_gtao_scaled\n  ";
+        } else {
+            edit = "%acbf_gtao_squared = fmul fast float " + value + ", " + value + "\n  "
+                "%acbf_gtao_delta = fsub fast float %acbf_gtao_squared, " + value + "\n  "
+                "%acbf_gtao_scaled = fmul fast float %acbf_gtao_delta, " + hex_float(strength-1.0f) + "\n  "
+                "%acbf_gtao_final = fadd fast float " + value + ", %acbf_gtao_scaled\n  ";
+        }
+        return once(ir, old, edit + "call void @dx.op.textureStore.f32(i32 67, %dx.types.Handle %1, i32 %4, i32 %5, i32 undef, float %acbf_gtao_final, float %acbf_gtao_final, float %acbf_gtao_final, float %acbf_gtao_final, i8 15)");
+    }
+    if (kind == Kind::cas) {
+        if (ir.find("ConstrastAdaptiveSharpenPass_cbuffer") == std::string::npos) return false;
+        // Keep the native fullscreen draw, input resource, pixel coordinates
+        // and alpha. At zero copy the exact center RGB sample; otherwise
+        // attenuate the native CAS neighbor coefficient, not DLSS sharpening.
+        if (step == 0) {
+            return once(ir, "call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 0, float %98)", "call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 0, float %20)") &&
+                   once(ir, "call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 1, float %99)", "call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 1, float %21)") &&
+                   once(ir, "call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 2, float %100)", "call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 2, float %22)");
+        }
+        return once(ir, "%68 = fmul fast float %66, %67", "%acbf_cas_gain = fmul fast float %67, " + hex_float(strength) + "\n  %68 = fmul fast float %66, %acbf_cas_gain");
+    }
     return false;
 }
 bool disassemble(const shader_desc &shader, std::string &ir) {
@@ -178,17 +217,23 @@ bool assemble(const std::string &ir, ComPtr<IDxcBlob> &blob) {
 void on_pipeline(device *d, pipeline_layout layout, uint32_t n, const pipeline_subobject *subs, pipeline original) {
     if (internal || !original.handle || !layout.handle || !d || d->get_api() != device_api::d3d12) return;
     for (uint32_t i = 0; i < n; ++i) {
-        if (subs[i].type != pipeline_subobject_type::compute_shader || !subs[i].data || subs[i].count != 1) continue;
+        const bool compute = subs[i].type == pipeline_subobject_type::compute_shader;
+        const bool pixel = subs[i].type == pipeline_subobject_type::pixel_shader;
+        if ((!compute && !pixel) || !subs[i].data || subs[i].count != 1) continue;
         auto &shader = *static_cast<const shader_desc *>(subs[i].data);
         if (!shader.code || !shader.code_size) continue;
         // Byte size prefilter avoids hashing unrelated compute pipelines.
-        if (shader.code_size != 5024 && shader.code_size != 7824 && shader.code_size != 7860 && shader.code_size != 23204) continue;
+        if (pixel && shader.code_size != 4208) continue;
+        if (compute && shader.code_size != 5024 && shader.code_size != 7824 && shader.code_size != 7860 && shader.code_size != 23204 && shader.code_size != 5120 && shader.code_size != 4416) continue;
         const uint64_t h = hash(shader.code, shader.code_size);
         Kind kind;
         if (h == fog_hash) kind = Kind::fog;
         else if (h == mb_hash_a || h == mb_hash_b) kind = Kind::mb;
         else if (h == shadow_hash) kind = Kind::shadow;
+        else if (h == gtao_hash_a || h == gtao_hash_b) kind = Kind::gtao;
+        else if (pixel && h == cas_hash) kind = Kind::cas;
         else continue;
+        if ((kind == Kind::cas) != pixel) continue;
         const int k = index(kind);
         ++matches[k];
         log("MATCH", names[k]);
@@ -200,7 +245,7 @@ void on_pipeline(device *d, pipeline_layout layout, uint32_t n, const pipeline_s
             std::lock_guard<std::mutex> lock(dxc_mutex);
             if (!disassemble(shader, ir)) return;
         }
-        for (int step = 0; step < steps; ++step) {
+        for (int step = 0; step <= max_step(kind); ++step) {
             if (step == native_step) continue;
             std::string edited = ir;
             if (!patch(kind, step, edited)) {
@@ -214,8 +259,7 @@ void on_pipeline(device *d, pipeline_layout layout, uint32_t n, const pipeline_s
             shader_desc replacement = shader;
             replacement.code = compiled->GetBufferPointer();
             replacement.code_size = compiled->GetBufferSize();
-            // Compute pipelines have only the supplied shader and original layout;
-            // retain all original subobjects (including flags) from ReShade.
+            // Preserve all supplied subobjects, including fullscreen graphics state.
             std::vector<pipeline_subobject> clone(subs, subs+n);
             clone[i].data = &replacement;
             pipeline created{};
@@ -236,8 +280,7 @@ void on_pipeline(device *d, pipeline_layout layout, uint32_t n, const pipeline_s
     }
 }
 void on_bind(command_list *c, pipeline_stage stages, pipeline original) {
-    if (internal || !enabled.load(std::memory_order_relaxed) ||
-        !(static_cast<unsigned>(stages) & static_cast<unsigned>(pipeline_stage::compute_shader))) return;
+    if (internal || !enabled.load(std::memory_order_relaxed)) return;
     pipeline replacement{};
     Kind kind = Kind::fog;
     {
@@ -245,13 +288,15 @@ void on_bind(command_list *c, pipeline_stage stages, pipeline original) {
         const auto it = variants.find(original.handle);
         if (it == variants.end()) return;
         kind = it->second.kind;
+        const auto required = kind == Kind::cas ? pipeline_stage::pixel_shader : pipeline_stage::compute_shader;
+        if (!(static_cast<unsigned>(stages) & static_cast<unsigned>(required))) return;
         const int step = selected[index(kind)].load();
-        if (step < 0 || step >= steps || step == native_step) return;
+        if (step < 0 || step > max_step(kind) || step == native_step) return;
         replacement = it->second.p[step];
     }
     if (!replacement.handle || replacement.handle == original.handle) return;
     InternalScope guard;
-    c->bind_pipeline(pipeline_stage::compute_shader, replacement);
+    c->bind_pipeline(kind == Kind::cas ? pipeline_stage::all : pipeline_stage::all_compute, replacement);
     if (binds_count[index(kind)].fetch_add(1, std::memory_order_relaxed) == 0) log("ACTIVE", names[index(kind)]);
 }
 void on_destroy(device *d, pipeline original) {
@@ -283,7 +328,7 @@ void overlay(effect_runtime *) {
         ImGui::PushID(k);
         int step = selected[k].load();
         ImGui::Text("%s: %d%%", names[k], percentages[k][step]);
-        if (ImGui::SliderInt("##strength", &step, 0, steps-1, "")) {
+        if (ImGui::SliderInt("##strength", &step, 0, max_step(static_cast<Kind>(k)), "")) {
             selected[k].store(step);
             save();
         }
@@ -297,10 +342,10 @@ void overlay(effect_runtime *) {
     }
     ImGui::SameLine();
     if (ImGui::Button("Suggested values")) {
-        selected[0].store(3); selected[1].store(6); selected[2].store(4);
+        selected[0].store(3); selected[1].store(6); selected[2].store(4); selected[3].store(6); selected[4].store(0);
         enabled.store(true); save();
     }
-    ImGui::TextWrapped("100% = original. Blur boosts the native camera and object blur vectors, not temporal-upscaler motion vectors. Contact shadows are NOT ambient occlusion. Only exact captured shaders are patched.");
+    ImGui::TextWrapped("100% = original. Blur boosts the native camera and object blur vectors, not temporal-upscaler motion vectors. GTAO adjusts filtered ambient visibility only. Contact shadows remain separate. CAS 0% copies the source pixel; it does not alter DLSS. Only exact captured shaders are patched.");
 }
 }
 BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
@@ -316,16 +361,16 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
         ini = folder + L"BlackFlagAtmosphere.ini";
         logfile = _wfopen((folder + L"BlackFlagAtmosphere.log").c_str(), L"w");
         enabled.store(GetPrivateProfileIntW(L"Atmosphere", L"Enabled", 0, ini.c_str()) != 0);
-        const int defaults[kind_count] = {75,200,100};
+        const int defaults[kind_count] = {75,200,100,100,100};
         for (int k = 0; k < kind_count; ++k) {
             const int value = static_cast<int>(GetPrivateProfileIntW(L"Atmosphere", keys[k], defaults[k], ini.c_str()));
             int closest = native_step;
-            for (int i = 0; i < steps; ++i) {
+            for (int i = 0; i <= max_step(static_cast<Kind>(k)); ++i) {
                 if (std::abs(percentages[k][i]-value) < std::abs(percentages[k][closest]-value)) closest=i;
             }
             selected[k].store(closest);
         }
-        log("Black Flag Resynced Atmosphere v0.2 EXP");
+        log("Black Flag Resynced Atmosphere v0.3 EXP");
         reshade::register_event<addon_event::init_pipeline>(on_pipeline);
         reshade::register_event<addon_event::bind_pipeline>(on_bind);
         reshade::register_event<addon_event::destroy_pipeline>(on_destroy);
