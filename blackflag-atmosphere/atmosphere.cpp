@@ -313,10 +313,10 @@ bool patch(Kind kind, int step, std::string &ir) {
                 "%acbf_gtao_scaled = fmul fast float %acbf_gtao_delta, " + hex_float(strength-1.0f) + "\n  "
                 "%acbf_gtao_final = fadd fast float " + value + ", %acbf_gtao_scaled\n  ";
         }
-        const int near = step / steps;
-        if (near < 0 || near >= near_ao_count) return false;
+        const int foreground_index = step / steps;
+        if (foreground_index < 0 || foreground_index >= near_ao_count) return false;
         std::string result = "%acbf_gtao_final";
-        if (near != 0) {
+        if (foreground_index != 0) {
             // Both vertical filters decode packed center linear-view depth
             // in %8. Add ambient-visibility detail only in the foreground,
             // not direct sunlight and not a blanket screen contrast filter.
@@ -330,7 +330,7 @@ bool patch(Kind kind, int step, std::string &ir) {
                 "%acbf_foreground_2t = fmul fast float %acbf_foreground_t, 2.000000e+00\n  "
                 "%acbf_foreground_curve = fsub fast float 3.000000e+00, %acbf_foreground_2t\n  "
                 "%acbf_foreground_weight = fmul fast float %acbf_foreground_t2, %acbf_foreground_curve\n  "
-                "%acbf_foreground_gain = fmul fast float %acbf_foreground_weight, " + hex_float(near_ao_values[near]/100.0f) + "\n  "
+                "%acbf_foreground_gain = fmul fast float %acbf_foreground_weight, " + hex_float(near_ao_values[foreground_index]/100.0f) + "\n  "
                 "%acbf_foreground_squared = fmul fast float %acbf_gtao_final, %acbf_gtao_final\n  "
                 "%acbf_foreground_delta = fsub fast float %acbf_foreground_squared, %acbf_gtao_final\n  "
                 "%acbf_foreground_scaled = fmul fast float %acbf_foreground_gain, %acbf_foreground_delta\n  "
