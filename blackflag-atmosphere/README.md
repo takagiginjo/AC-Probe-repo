@@ -1,11 +1,25 @@
-# Black Flag Resynced – Atmosphere v0.1 EXP
+# Black Flag Resynced Atmosphere v0.2 EXP
+Target: PC / DX12, captured game 1.0.9. Experimental, runtime verification required.
 
-For the 1.0.9 DX12 PC game with ReShade 6.8 full add-on support. A proof of concept: native scattering strength and native LUT temperature, with the original motion blur and other post-processing untouched. No ReShade FX files and no modified FORGE archives. No captured Ubisoft shaders are distributed: matching shaders are disassembled and edited in memory using Microsoft's DXC, then validated and used to create separate compute pipeline variants. The unmodified pipeline stays available on failure and on reset.
+## Installation
+- Start from a game installation that launches cleanly; back up saves/config.
+- Use full add-on support ReShade. Extract the combined package beside the game executable (both .addon64 files plus the BlackFlagAtmosphere-DXC folder).
+- Remove the old standalone RenoDX Black Flag addon and the DX12 probe addon from the game folder before launching. Do not run the old Atmosphere addon in parallel. No .fx shaders, forge changes or extra ASI loader required.
+- Open ReShade Home and select **Black Flag Atmosphere** and **Black Flag Color and Effects**. The two modules form the same package but have distinct control panels. Grade settings use a separate ReShade config namespace; copy your RenoDX values manually.
+- Native effects start disabled on a clean config. Click Suggested values (75% fog, 200% vector blur, 100% contact shadows), then adjust. All native settings auto-save. The existing v0.1 Enabled setting is honored. 100% = original.
+- The Clear Caribbean button is only a starting preset (50% coolness, 70% color-filter strength and bloom), not a reproduction of the screenshot. Native grade is off and defaults are neutral on a clean config. Enable RenoDX grading to use the grading controls; adjust color-filter and effects independently.
 
-## Install
-Remove the old 00-ACBlackFlagResynced-DX12-Probe.addon64. Copy the addon64 and BlackFlagAtmosphere-DXC directory (with its Microsoft DXC runtime DLLs) beside the game executable. ReShade must be the full add-on version. Do not copy the DXC DLLs directly into the game directory.
+## Rendering
+- Fog: native volumetric extinction, 0–200% (not a fullscreen haze filter).
+- Motion blur: both captured native CS_CalculateBlurParams shader variants, 0–300%; scales the blur-only camera/object vector strength before the native cap and tile processing. Does not rewrite raw temporal or DLSS vectors. Native shutter/clamp may limit visible gain.
+- Contact shadows: native CS_ScreenSpaceShadowBend 0–200%, native default. This is NOT SSAO/GTAO/HBAO and is not a replacement for true AO. Actual AO pass remains unconfirmed.
+- Native blur, fog and shadows use exact captured shader hashes, in-memory DXIL assembly/validation and original layouts. Unmatched or failed variants use the original pipeline.
+- Color grade: pinned RenoDX AP1 grading, native SDR/HDR LUT generation, exposure/contrast/highlights/shadows/saturation/dechroma/flare/coolness/filter and local-exposure strength/shoulder/toe. Original SDR/HDR tonemap curves, UI, video, and swapchain are retained; no forced HDR mode.
+- Bloom: original scene bloom gain. Native vignette: 0=off, 100=original, above 100 strengthens. CA: 0=off, radial scene-colour red/blue offsets in texel units, with boundary fade. Only the captured 0x0C178D3A scene-composition variant is targeted for bloom/CA/vignette; other settings/quality modes may not use it.
+- The color addon is derived from RenoDX source (MIT, Carlos Lopez Jr; game addon Copyright 2026 Musa Haji; https://github.com/clshortfuse/renodx at e691f0d015c06cb155d6892773a938a2e4458b33). License included. No copied proprietary game dumps in this repo.
 
-Open ReShade's Add-ons tab and locate Black Flag Atmosphere. Start with the experiment disabled, load the save, then enable it and test fog 75% and temperature -25. Fog ranges 0–200%, plus 100% native; temperature -100 to +100, 0 native. Steps are 25 to minimize variant creation and GPU resource costs. Temperature changes apply on the game's next native LUT dispatch, so might not appear instantly. Save settings if satisfied. Restore vanilla disables replacement; delete the addon64 to uninstall.
-
-## Diagnostics
-Send BlackFlagAtmosphere.log and screenshots with enabled/disabled at the same location. Native shader matches, generated variants and active binds are logged. Zero variants or no active binds means the mod has not actually modified rendering. DXC assembly/validation or PSO creation may fail on the game's shader or driver; in that case the corresponding setting falls back to vanilla. No guarantee of all haze being affected (sky aerial perspective is a separate system). No gameplay validation yet. Initial defaults are suggestions, not a calibrated color profile.
+## Verify
+1. Launch clean with native effects disabled and grade off, effects at native values. Check HUD/menus and loading.
+2. Enable native effects; verify matched/ready/bind counts and BlackFlagAtmosphere.log. Compare 100 vs 200 vs 300% blur while Edward sprints and rotates camera; test DLAA and Quality separately. Check 0 vs 100% fog, 100 vs 150% contact shadows.
+3. Try the grade controls in daylight, interiors, dusk; compare SDR/HDR if available. LUT changes may wait for game LUT regeneration. Toggle native vignette 0/100/150 and CA 0/25/100; check HUD and image borders. 
+4. If crash or no effects: remove both addon64 files; keep original game files untouched. Share logs and which slider/scene caused it. Disable suspect module individually.

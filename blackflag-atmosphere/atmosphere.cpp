@@ -13,26 +13,37 @@
 #include <cstdint>
 #include <cstring>
 #include <algorithm>
+#include <cstdlib>
 
 using namespace reshade::api;
 using Microsoft::WRL::ComPtr;
 extern "C" __declspec(dllexport) const char *NAME = "Black Flag Resynced Atmosphere";
-extern "C" __declspec(dllexport) const char *DESCRIPTION = "Native, opt-in fog and color LUT experiments for Black Flag Resynced 1.0.9.";
+extern "C" __declspec(dllexport) const char *DESCRIPTION = "Native fog, vector motion blur and contact shadows for Black Flag Resynced 1.0.9.";
 
 namespace {
-constexpr uint64_t fog_hash = 0x4bf37c2ae27a46d7ull, lut_hash = 0xf41694234b7b56c5ull;
+constexpr uint64_t fog_hash = 0x4bf37c2ae27a46d7ull;
+constexpr uint64_t mb_hash_a = 0x4b1c2a2ee6a74632ull, mb_hash_b = 0x61554001957af629ull;
+constexpr uint64_t shadow_hash = 0xbdcd2e89fad9f930ull;
 constexpr int steps = 9, native_step = 4;
-enum class Kind { fog, lut };
+enum class Kind { fog, mb, shadow };
+constexpr int kind_count = 3;
+constexpr int percentages[kind_count][steps] = {
+    {0,25,50,75,100,125,150,175,200},
+    {0,25,50,75,100,150,200,250,300},
+    {0,25,50,75,100,125,150,175,200}
+};
+constexpr const char *names[] = {"Fog", "Native vector blur", "Contact shadows"};
+constexpr const wchar_t *keys[] = {L"FogPercent",L"MotionBlurPercent",L"ContactShadowPercent"};
+int index(Kind k) { return static_cast<int>(k); }
 struct Variants {
     Kind kind;
     std::array<pipeline, steps> p{};
 };
 std::mutex state_mutex, log_mutex, dxc_mutex;
 std::unordered_map<uint64_t, Variants> variants;
-std::atomic<int> fog_step{3}, lut_step{3};
+std::atomic<int> selected[kind_count] = {3,6,4};
 std::atomic<bool> enabled{false};
-std::atomic<unsigned> fog_matches{0}, lut_matches{0}, fog_ready{0}, lut_ready{0};
-std::atomic<unsigned> fog_binds{0}, lut_binds{0};
+std::atomic<unsigned> matches[kind_count]{}, ready_count[kind_count]{}, binds_count[kind_count]{};
 thread_local bool internal = false;
 std::wstring folder, ini;
 FILE *logfile = nullptr;
@@ -110,17 +121,29 @@ bool patch(Kind kind, int step, std::string &ir) {
         const float scale = static_cast<float>(step) / native_step;
         return once(ir, old, hex_float(static_cast<float>(original) * scale));
     }
-    if (ir.find("@CS_LUT(") == std::string::npos) return false;
-    // Native scene-linear RGB, immediately before its log encoding and the
-    // final 3D LUT lookup. Positive temperature is warmer; negative is cooler.
-    // Keep green and the rest of the native grade unchanged.
-    const float t = static_cast<float>(step - native_step) / native_step;
-    const std::string r = "%418 = call float @dx.op.unary.f32(i32 23, float %415)";
-    const std::string b = "%424 = call float @dx.op.unary.f32(i32 23, float %417)";
-    return once(ir, r, "%acbf_temp_r = fmul fast float %415, " + hex_float(1.0f + 0.12f * t) +
-        "\n  %418 = call float @dx.op.unary.f32(i32 23, float %acbf_temp_r)") &&
-        once(ir, b, "%acbf_temp_b = fmul fast float %417, " + hex_float(1.0f - 0.18f * t) +
-        "\n  %424 = call float @dx.op.unary.f32(i32 23, float %acbf_temp_b)");
+    const float strength = percentages[index(kind)][step] / 100.0f;
+    if (kind == Kind::mb) {
+        if (ir.find("@CS_CalculateBlurParams(") == std::string::npos) return false;
+        // Scale blur-only vectors after camera/object motion combination. The
+        // native length clamp, deadzone and tile chain remain in place.
+        return once(ir, "%303 = fmul fast float %271, %302",
+            "%acbf_mb_gain = fmul fast float %302, " + hex_float(strength) +
+            "\n  %303 = fmul fast float %271, %acbf_mb_gain") &&
+            once(ir, "%304 = fmul fast float %272, %302",
+            "%304 = fmul fast float %272, %acbf_mb_gain");
+    }
+    if (kind == Kind::shadow) {
+        if (ir.find("@CS_ScreenSpaceShadowBend(") == std::string::npos) return false;
+        // Adjust only the new screen-space visibility contribution, preserving
+        // previously accumulated shadows and all other output channels.
+        return once(ir, "%2126 = call float @dx.op.binary.f32(i32 36, float %2120, float %2123)",
+            "%acbf_occ = fsub fast float 1.000000e+00, %2120\n  "
+            "%acbf_occ_scaled = fmul fast float %acbf_occ, " + hex_float(strength) +
+            "\n  %acbf_visibility = fsub fast float 1.000000e+00, %acbf_occ_scaled\n  "
+            "%acbf_visibility_clamped = call float @dx.op.unary.f32(i32 7, float %acbf_visibility)\n  "
+            "%2126 = call float @dx.op.binary.f32(i32 36, float %acbf_visibility_clamped, float %2123)");
+    }
+    return false;
 }
 bool disassemble(const shader_desc &shader, std::string &ir) {
     if (!ensure_dxc()) return false;
@@ -159,14 +182,16 @@ void on_pipeline(device *d, pipeline_layout layout, uint32_t n, const pipeline_s
         auto &shader = *static_cast<const shader_desc *>(subs[i].data);
         if (!shader.code || !shader.code_size) continue;
         // Byte size prefilter avoids hashing unrelated compute pipelines.
-        if (shader.code_size != 5024 && shader.code_size != 7292) continue;
+        if (shader.code_size != 5024 && shader.code_size != 7824 && shader.code_size != 7860 && shader.code_size != 23204) continue;
         const uint64_t h = hash(shader.code, shader.code_size);
-        if (h != fog_hash && h != lut_hash) continue;
-        Kind kind = h == fog_hash ? Kind::fog : Kind::lut;
-        auto &matched = kind == Kind::fog ? fog_matches : lut_matches;
-        auto &ready = kind == Kind::fog ? fog_ready : lut_ready;
-        ++matched;
-        log(kind == Kind::fog ? "MATCH CS_IntegrateScattering" : "MATCH CS_LUT");
+        Kind kind;
+        if (h == fog_hash) kind = Kind::fog;
+        else if (h == mb_hash_a || h == mb_hash_b) kind = Kind::mb;
+        else if (h == shadow_hash) kind = Kind::shadow;
+        else continue;
+        const int k = index(kind);
+        ++matches[k];
+        log("MATCH", names[k]);
         Variants v{kind};
         v.p[native_step] = original;
         std::string ir;
@@ -196,8 +221,8 @@ void on_pipeline(device *d, pipeline_layout layout, uint32_t n, const pipeline_s
             pipeline created{};
             if (d->create_pipeline(layout, n, clone.data(), &created) && created.handle) {
                 v.p[step] = created;
-                ++ready;
-                char msg[64]; snprintf(msg, sizeof(msg), "%s step=%d", kind == Kind::fog ? "fog" : "temperature", step);
+                ++ready_count[k];
+                char msg[64]; snprintf(msg, sizeof(msg), "%s step=%d", names[k], step);
                 log("VARIANT READY", msg);
             } else {
                 log("PIPELINE", "Variant creation failed; native retained for this step");
@@ -220,15 +245,14 @@ void on_bind(command_list *c, pipeline_stage stages, pipeline original) {
         const auto it = variants.find(original.handle);
         if (it == variants.end()) return;
         kind = it->second.kind;
-        const int step = kind == Kind::fog ? fog_step.load() : lut_step.load();
+        const int step = selected[index(kind)].load();
         if (step < 0 || step >= steps || step == native_step) return;
         replacement = it->second.p[step];
     }
     if (!replacement.handle || replacement.handle == original.handle) return;
     InternalScope guard;
     c->bind_pipeline(pipeline_stage::compute_shader, replacement);
-    auto &binds = kind == Kind::fog ? fog_binds : lut_binds;
-    if (binds.fetch_add(1, std::memory_order_relaxed) == 0) log(kind == Kind::fog ? "ACTIVE fog" : "ACTIVE temperature");
+    if (binds_count[index(kind)].fetch_add(1, std::memory_order_relaxed) == 0) log("ACTIVE", names[index(kind)]);
 }
 void on_destroy(device *d, pipeline original) {
     if (internal) return;
@@ -247,28 +271,36 @@ void save() {
     wchar_t buf[32];
     swprintf_s(buf, L"%d", enabled.load() ? 1 : 0);
     WritePrivateProfileStringW(L"Atmosphere", L"Enabled", buf, ini.c_str());
-    swprintf_s(buf, L"%d", fog_step.load()*25);
-    WritePrivateProfileStringW(L"Atmosphere", L"FogPercent", buf, ini.c_str());
-    swprintf_s(buf, L"%d", (lut_step.load()-4)*25);
-    WritePrivateProfileStringW(L"Atmosphere", L"Temperature", buf, ini.c_str());
+    for (int k = 0; k < kind_count; ++k) {
+        swprintf_s(buf, L"%d", percentages[k][selected[k].load()]);
+        WritePrivateProfileStringW(L"Atmosphere", keys[k], buf, ini.c_str());
+    }
 }
 void overlay(effect_runtime *) {
     bool en = enabled.load();
-    if (ImGui::Checkbox("Enable native atmosphere experiment", &en)) enabled.store(en);
-    int fog = fog_step.load();
-    int temp = lut_step.load()-4;
-    ImGui::Text("Volumetric scattering: %d%%", fog*25);
-    if (ImGui::SliderInt("##fog", &fog, 0, 8, "")) fog_step.store(fog);
-    ImGui::Text("Color temperature: %+d (negative = cooler)", temp*25);
-    if (ImGui::SliderInt("##temp", &temp, -4, 4, "")) lut_step.store(temp+4);
-    if (ImGui::Button("Restore vanilla")) { fog_step.store(4); lut_step.store(4); enabled.store(false); }
+    if (ImGui::Checkbox("Enable native effects", &en)) { enabled.store(en); save(); }
+    for (int k = 0; k < kind_count; ++k) {
+        ImGui::PushID(k);
+        int step = selected[k].load();
+        ImGui::Text("%s: %d%%", names[k], percentages[k][step]);
+        if (ImGui::SliderInt("##strength", &step, 0, steps-1, "")) {
+            selected[k].store(step);
+            save();
+        }
+        ImGui::Text("Matches / variants / binds: %u / %u / %u", matches[k].load(), ready_count[k].load(), binds_count[k].load());
+        ImGui::PopID();
+    }
+    if (ImGui::Button("Restore vanilla")) {
+        for (auto &v : selected) v.store(native_step);
+        enabled.store(false);
+        save();
+    }
     ImGui::SameLine();
-    if (ImGui::Button("Suggested values")) { fog_step.store(3); lut_step.store(3); }
-    if (ImGui::Button("Save settings")) save();
-    ImGui::Separator();
-    ImGui::Text("Fog matches / variants / binds: %u / %u / %u", fog_matches.load(), fog_ready.load(), fog_binds.load());
-    ImGui::Text("LUT matches / variants / binds: %u / %u / %u", lut_matches.load(), lut_ready.load(), lut_binds.load());
-    ImGui::TextWrapped("LUT changes appear when the game regenerates its native color LUT. Fog and temperature are experimental; unmatched or invalid shader variants stay vanilla.");
+    if (ImGui::Button("Suggested values")) {
+        selected[0].store(3); selected[1].store(6); selected[2].store(4);
+        enabled.store(true); save();
+    }
+    ImGui::TextWrapped("100% = original. Blur boosts the native camera and object blur vectors, not temporal-upscaler motion vectors. Contact shadows are NOT ambient occlusion. Only exact captured shaders are patched.");
 }
 }
 BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
@@ -284,11 +316,16 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
         ini = folder + L"BlackFlagAtmosphere.ini";
         logfile = _wfopen((folder + L"BlackFlagAtmosphere.log").c_str(), L"w");
         enabled.store(GetPrivateProfileIntW(L"Atmosphere", L"Enabled", 0, ini.c_str()) != 0);
-        const int f = static_cast<int>(GetPrivateProfileIntW(L"Atmosphere", L"FogPercent", 75, ini.c_str()));
-        const int t = static_cast<int>(GetPrivateProfileIntW(L"Atmosphere", L"Temperature", -25, ini.c_str()));
-        fog_step.store(std::clamp(f / 25, 0, 8));
-        lut_step.store(std::clamp(t / 25 + 4, 0, 8));
-        log("Black Flag Resynced Atmosphere v0.1 EXP");
+        const int defaults[kind_count] = {75,200,100};
+        for (int k = 0; k < kind_count; ++k) {
+            const int value = static_cast<int>(GetPrivateProfileIntW(L"Atmosphere", keys[k], defaults[k], ini.c_str()));
+            int closest = native_step;
+            for (int i = 0; i < steps; ++i) {
+                if (std::abs(percentages[k][i]-value) < std::abs(percentages[k][closest]-value)) closest=i;
+            }
+            selected[k].store(closest);
+        }
+        log("Black Flag Resynced Atmosphere v0.2 EXP");
         reshade::register_event<addon_event::init_pipeline>(on_pipeline);
         reshade::register_event<addon_event::bind_pipeline>(on_bind);
         reshade::register_event<addon_event::destroy_pipeline>(on_destroy);
