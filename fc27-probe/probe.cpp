@@ -17,7 +17,7 @@ extern "C" __declspec(dllexport) const char *NAME="Black Flag Resynced DX12 Prob
 static constexpr const char *probe_banner="Black Flag Resynced DX12 Probe v0.2 - targeted AO bindings";
 #else
 extern "C" __declspec(dllexport) const char *NAME="FC27 Targeted Probe";
-static constexpr const char *probe_banner="FC27 Targeted Probe v0.3";
+static constexpr const char *probe_banner="FC27 Targeted Probe v0.4";
 #endif
 extern "C" __declspec(dllexport) const char *DESCRIPTION="Read-only DX12 resource and pipeline survey.";
 static std::mutex mx;
@@ -87,7 +87,7 @@ static void on_pipeline(device*d,pipeline_layout layout,uint32_t n,const pipelin
    if(!a[k].code||!a[k].code_size||a[k].code_size>4*1024*1024)continue;
    auto h=hash(a[k].code,a[k].code_size);
    if(pipeline_lines++<30000)fprintf(logfile,"PIPE %llx layout=%llx %s hash=%016llx bytes=%zu\n",(unsigned long long)p.handle,(unsigned long long)layout.handle,cs?"CS":"PS",(unsigned long long)h,a[k].code_size);
-   if(false){auto &list=bytecodes[p.handle];bool exists=false;for(auto &x:list)if(x.first==h)exists=true;if(!exists){auto *b=(const unsigned char*)a[k].code;list.push_back({h,std::vector<unsigned char>(b,b+a[k].code_size)});stored_bytes+=a[k].code_size;}}
+   if(stored_bytes+a[k].code_size<=64ull*1024*1024){auto &list=bytecodes[p.handle];bool exists=false;for(auto &x:list)if(x.first==h)exists=true;if(!exists){auto *b=(const unsigned char*)a[k].code;list.push_back({h,std::vector<unsigned char>(b,b+a[k].code_size)});stored_bytes+=a[k].code_size;}}
    if(ao_target(h)){ao_pipes.insert(p.handle);if(ao_dumped.insert(h).second){wchar_t name[96];swprintf(name,96,L"\\AO_%016llx.cso",(unsigned long long)h);FILE*f=_wfopen((dir+name).c_str(),L"wb");if(f){fwrite(a[k].code,1,a[k].code_size,f);fclose(f);}fprintf(logfile,"AO_SHADER pipe=%llx hash=%016llx layout=%llx\n",(unsigned long long)p.handle,(unsigned long long)h,(unsigned long long)layout.handle);}}
    if(false){wchar_t name[96];swprintf(name,96,L"\\%ls_%016llx.cso",cs?L"CS":L"PS",(unsigned long long)h);FILE*f=_wfopen((dir+name).c_str(),L"wb");if(f){size_t wrote=fwrite(a[k].code,1,a[k].code_size,f);fclose(f);if(wrote==a[k].code_size)++dumps;else fprintf(logfile,"DUMP_WRITE_FAILED %016llx\n",(unsigned long long)h);}else fprintf(logfile,"DUMP_OPEN_FAILED %016llx\n",(unsigned long long)h);}
   }
@@ -142,7 +142,7 @@ static void capture(command_list*c,bool compute,bool fullscreen=false){
 #ifdef BLACKFLAG_RESYNCED_PROBE
  if(!compute||!ao_pipes.count(p)||frame%60!=0)return;
 #else
- if(!remaining)return; if(sequence++<12000)fprintf(logfile,"PASS frame=%u seq=%u pipe=%llx stage=%s fullscreen=%u target=%u\n",frame,sequence,(unsigned long long)p,compute?"CS":"PS",unsigned(fullscreen),unsigned(ao_pipes.count(p))); if(!ao_pipes.count(p))return; fprintf(logfile,"TARGET frame=%u pipe=%llx stage=%s\n",frame,(unsigned long long)p,compute?"CS":"PS");
+ if(!remaining)return; if(sequence++<12000)fprintf(logfile,"PASS frame=%u seq=%u pipe=%llx stage=%s fullscreen=%u target=%u\n",frame,sequence,(unsigned long long)p,compute?"CS":"PS",unsigned(fullscreen),unsigned(ao_pipes.count(p))); if(!ao_pipes.count(p)&&!compute&&!fullscreen)return; if(ao_pipes.count(p)) fprintf(logfile,"TARGET frame=%u pipe=%llx stage=%s\n",frame,(unsigned long long)p,compute?"CS":"PS");
 #endif
  struct Hit{Entry e;unsigned param,slot;};std::vector<Hit> hits;bool found=false;
  auto &tables=compute?st.compute_tables:st.graphics_tables;
@@ -153,21 +153,21 @@ static void capture(command_list*c,bool compute,bool fullscreen=false){
  for(auto &h:hits){auto t=textures.find(h.e.res);if(t==textures.end())continue;uint64_t key=p^(h.e.res*0x9e3779b97f4a7c15ull)^(uint64_t(h.param)<<40)^(uint64_t(h.slot)<<24)^(uint64_t(h.e.type)<<8);if(ao_seen.size()>=4096||!ao_seen.insert(key).second)continue;fprintf(logfile,"AO_BIND frame=%u pipe=%llx param=%u slot=%u type=%u res=%llx %ux%u fmt=%u\n",frame,(unsigned long long)p,h.param,h.slot,h.e.type,(unsigned long long)h.e.res,t->second.w,t->second.h,h.e.fmt);}
  fflush(logfile);return;
 #endif
- for(auto &h:hits){auto t=textures.find(h.e.res);if(t!=textures.end()&&focus_lines++<20000)fprintf(logfile,"TARGET_BIND frame=%u pipe=%llx param=%u slot=%u type=%u res=%llx %ux%u fmt=%u\n",frame,(unsigned long long)p,h.param,h.slot,h.e.type,(unsigned long long)h.e.res,t->second.w,t->second.h,h.e.fmt);} return;
- bool hdr=false,output=false; for(auto &h:hits){auto t=textures.find(h.e.res);if(t==textures.end())continue;auto f=h.e.fmt;bool color=f==10||f==26||f==28||f==29||f==87||f==91;hdr|=(f==10||f==26||f==54);output|=color&&(h.e.type==3||h.e.type==99);}
- if((compute||fullscreen)&&hdr&&output&&post_lines<6000&&post_seen.insert(p).second){
-  for(auto &h:hits){if(post_lines>=6000)break;auto t=textures.find(h.e.res);if(t==textures.end())continue;++post_lines;fprintf(logfile,"POST frame=%u pipe=%llx stage=%s param=%u slot=%u type=%u res=%llx %ux%u fmt=%u\\n",frame,(unsigned long long)p,compute?"CS":"PS",h.param,h.slot,h.e.type,(unsigned long long)h.e.res,t->second.w,t->second.h,h.e.fmt);}
-  auto it=bytecodes.find(p);if(it!=bytecodes.end())for(auto &x:it->second){if(post_dumped.size()>=512||!post_dumped.insert(x.first).second)continue;wchar_t name[96];swprintf(name,96,L"\\\\POST_%016llx.cso",(unsigned long long)x.first);FILE*f=_wfopen((dir+name).c_str(),L"wb");if(f){fwrite(x.second.data(),1,x.second.size(),f);fclose(f);fprintf(logfile,"POST_SHADER pipe=%llx hash=%016llx\\n",(unsigned long long)p,(unsigned long long)x.first);}}
+ if(ao_pipes.count(p))for(auto &h:hits){auto t=textures.find(h.e.res);if(t!=textures.end()&&focus_lines++<20000)fprintf(logfile,"TARGET_BIND frame=%u pipe=%llx param=%u slot=%u type=%u res=%llx %ux%u fmt=%u\n",frame,(unsigned long long)p,h.param,h.slot,h.e.type,(unsigned long long)h.e.res,t->second.w,t->second.h,h.e.fmt);}
+ bool hdr=false,output=false,large=false; for(auto &h:hits){auto t=textures.find(h.e.res);if(t==textures.end())continue;large|=t->second.w>=640&&t->second.h>=360;auto f=h.e.fmt;bool color=f==10||f==26||f==28||f==29||f==87||f==91;hdr|=(f==10||f==26||f==54);output|=color&&(h.e.type==unsigned(descriptor_type::unordered_access_view)||h.e.type==99);}
+ if((compute||fullscreen)&&large&&output&&post_lines<6000&&post_seen.insert(p).second){
+  for(auto &h:hits){if(post_lines>=6000)break;auto t=textures.find(h.e.res);if(t==textures.end())continue;++post_lines;fprintf(logfile,"POST frame=%u pipe=%llx stage=%s param=%u slot=%u type=%u res=%llx %ux%u fmt=%u\n",frame,(unsigned long long)p,compute?"CS":"PS",h.param,h.slot,h.e.type,(unsigned long long)h.e.res,t->second.w,t->second.h,h.e.fmt);}
+  auto it=bytecodes.find(p);if(it!=bytecodes.end())for(auto &x:it->second){if(post_dumped.size()>=128||!post_dumped.insert(x.first).second)continue;wchar_t name[96];swprintf(name,96,L"\\\\POST_%016llx.cso",(unsigned long long)x.first);FILE*f=_wfopen((dir+name).c_str(),L"wb");if(f){fwrite(x.second.data(),1,x.second.size(),f);fclose(f);fprintf(logfile,"POST_SHADER pipe=%llx hash=%016llx\n",(unsigned long long)p,(unsigned long long)x.first);}}
  }
- if(!found||focus_lines>=8000)return;
+ if(!large||!found||focus_lines>=8000)return;
  for(auto &h:hits){auto t=textures.find(h.e.res);uint64_t key=p^(h.e.res*0x9e3779b97f4a7c15ull)^(uint64_t(h.param)<<40)^(uint64_t(h.slot)<<24)^(uint64_t(h.e.type)<<8);if(!focus_seen.insert(key).second)continue;
  if(focus_lines++>=8000)break;fprintf(logfile,"FOCUS frame=%u pipe=%llx stage=%s param=%u slot=%u type=%u res=%llx %ux%u fmt=%u candidate=%u\n",frame,(unsigned long long)p,compute?"CS":"PS",h.param,h.slot,h.e.type,(unsigned long long)h.e.res,t->second.w,t->second.h,h.e.fmt,unsigned(candidate(h.e.fmt)));}
- auto it=bytecodes.find(p);if(it!=bytecodes.end())for(auto &x:it->second){if(focus_dumped.size()>=512||!focus_dumped.insert(x.first).second)continue;wchar_t name[96];swprintf(name,96,L"\\FOCUS_%016llx.cso",(unsigned long long)x.first);FILE*f=_wfopen((dir+name).c_str(),L"wb");if(f){fwrite(x.second.data(),1,x.second.size(),f);fclose(f);fprintf(logfile,"FOCUS_SHADER pipe=%llx hash=%016llx\n",(unsigned long long)p,(unsigned long long)x.first);}}
+ auto it=bytecodes.find(p);if(it!=bytecodes.end())for(auto &x:it->second){if(focus_dumped.size()>=128||!focus_dumped.insert(x.first).second)continue;wchar_t name[96];swprintf(name,96,L"\\FOCUS_%016llx.cso",(unsigned long long)x.first);FILE*f=_wfopen((dir+name).c_str(),L"wb");if(f){fwrite(x.second.data(),1,x.second.size(),f);fclose(f);fprintf(logfile,"FOCUS_SHADER pipe=%llx hash=%016llx\n",(unsigned long long)p,(unsigned long long)x.first);}}
 }
 static bool draw(command_list*c,uint32_t vertices,uint32_t instances,uint32_t,uint32_t){capture(c,false,instances==1&&(vertices==3||vertices==4||vertices==6));return false;}
 static bool indexed(command_list*c,uint32_t indices,uint32_t instances,uint32_t,int32_t,uint32_t){capture(c,false,instances==1&&indices==6);return false;}
-static bool dispatch(command_list*c,uint32_t,uint32_t,uint32_t){capture(c,true);return false;}
-static void present(effect_runtime*){std::lock_guard<std::mutex> l(mx);++frame;if(remaining){--remaining;if(!remaining&&logfile){fprintf(logfile,"CAPTURE END\n");fflush(logfile);}} bool down=(GetAsyncKeyState(VK_F8)&0x8000)!=0;if(down&&!key_down){remaining=4;focus_lines=0;sequence=0;if(logfile)fprintf(logfile,"CAPTURE START frame=%u\n",frame);}key_down=down;if(logfile&&frame%120==0){fprintf(logfile,"FRAME %u textures=%zu views=%zu shaders=%u binding_events=%u copies=%u resource_events=%u view_events=%u pipeline_events=%u\n",frame,textures.size(),views.size(),dumps,lines,copies,resource_lines,view_lines,pipeline_lines);fflush(logfile);}}
+static bool dispatch(command_list*c,uint32_t x,uint32_t y,uint32_t z){{std::lock_guard<std::mutex> l(mx);if(remaining&&logfile&&sequence<12000)fprintf(logfile,"DISPATCH frame=%u seq=%u groups=%u,%u,%u\n",frame,sequence+1,x,y,z);}capture(c,true);return false;}
+static void present(effect_runtime*){std::lock_guard<std::mutex> l(mx);++frame;if(remaining){--remaining;if(!remaining&&logfile){fprintf(logfile,"CAPTURE END\n");fflush(logfile);}} bool down=(GetAsyncKeyState(VK_F8)&0x8000)!=0;if(down&&!key_down){remaining=4;focus_lines=0;sequence=0;post_lines=0;post_seen.clear();focus_seen.clear();if(logfile)fprintf(logfile,"CAPTURE START frame=%u\n",frame);}key_down=down;if(logfile&&frame%120==0){fprintf(logfile,"FRAME %u textures=%zu views=%zu shaders=%u binding_events=%u copies=%u resource_events=%u view_events=%u pipeline_events=%u\n",frame,textures.size(),views.size(),dumps,lines,copies,resource_lines,view_lines,pipeline_lines);fflush(logfile);}}
 BOOL APIENTRY DllMain(HMODULE m,DWORD reason,LPVOID){
  if(reason==DLL_PROCESS_ATTACH){if(!reshade::register_addon(m))return FALSE;
  wchar_t path[MAX_PATH];DWORD n=GetModuleFileNameW(m,path,MAX_PATH);if(n&&n<MAX_PATH){std::wstring p(path,n);p.resize(p.find_last_of(L'.'));logfile=_wfopen((p+L".log").c_str(),L"w");dir=p+L"-shaders";CreateDirectoryW(dir.c_str(),nullptr);}
