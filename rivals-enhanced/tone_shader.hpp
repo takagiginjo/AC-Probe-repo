@@ -5,6 +5,7 @@ SamplerState sceneSampler : register(s0);
 cbuffer ToneControls : register(b13) {
     float exposureEV; float contrast; float shadows; float highlights;
     float saturation; float gamma; float warmth; float chromaticPixels;
+    float shoulder; float displayEncoded; float pad0; float pad1;
 };
 float2 boundedUV(float2 uv,float2 d) {return clamp(uv,0.5/d,1.0-0.5/d);}
 float4 gradePS(float4 pos:SV_Position):SV_Target {
@@ -20,7 +21,10 @@ float4 gradePS(float4 pos:SV_Position):SV_Target {
         src.r=hdrScene.SampleLevel(sceneSampler,boundedUV(uv+offset,dim),0).r;
         src.b=hdrScene.SampleLevel(sceneSampler,boundedUV(uv-offset,dim),0).b;
     }
-    float3 c=max(src.rgb,0.0)*exp2(exposureEV);
+    float3 c=max(src.rgb,0.0);
+    // FXAA fallback consumes display-referred UNORM input. Work approximately in linear light.
+    if(displayEncoded>0.5)c=pow(c,2.2);
+    c*=exp2(exposureEV);
     c*=exp2(float3(warmth*0.15,0,-warmth*0.15));
     const float3 lumaWeights=float3(0.2126,0.7152,0.0722);
     float l=max(dot(c,lumaWeights),1e-6);
@@ -34,10 +38,12 @@ float4 gradePS(float4 pos:SV_Position):SV_Target {
     float highlightWeight=graded/(graded+0.5);
     if(highlights<0) graded/=1.0+(-highlights)*highlightWeight*graded;
     else graded*=exp2(highlights*highlightWeight);
+    graded /= 1.0+saturate(shoulder)*max(graded-0.18,0.0);
     graded=0.18*pow(max(graded/0.18,1e-6),1.0/max(gamma,0.1));
     c*=graded/l;
     float y=dot(c,lumaWeights);
     c=max(lerp(y.xxx,c,saturation),0.0);
+    if(displayEncoded>0.5)c=pow(saturate(c),1.0/2.2);
     return float4(c,src.a);
 }
 )HLSL";

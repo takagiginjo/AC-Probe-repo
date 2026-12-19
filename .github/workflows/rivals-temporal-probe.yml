@@ -16,7 +16,7 @@ jobs:
       - run: cmake --build build-rivals-temporal --config Release
       - uses: actions/upload-artifact@v4
         with:
-          name: NFSRivals-Temporal-Probe-v0.1
+          name: NFSRivals-Temporal-Probe-v0.2
           path: |
             build-rivals-temporal/Release/*.addon64
             rivals-temporal-probe/README.md

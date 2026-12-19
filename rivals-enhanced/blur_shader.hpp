@@ -46,19 +46,30 @@ float4 mainPS(float4 pos : SV_Position) : SV_Target {
     float3 sum = 0;
     float weightSum = 0;
     float nativeLength = length(nativeUV * dim);
+    // Symmetric, screen-stable interleaved-gradient phase. Reduces discrete ghost bands
+    // on long streaks without temporal noise or increasing the 8/16 color-tap budget.
+    float noise = frac(52.9829189 * frac(dot(floor(pos.xy), float2(0.06711056,0.00583715))));
+    float jitter = (noise - 0.5) * smoothstep(4.0,float(n)*1.5,pixels);
     [loop] for(int i=0;i<n;++i) {
         // Centered deterministic shutter, without one-sided noise/trails.
         float phase = (i+0.5)/n - 0.5;
+        phase += sign(phase)*jitter/n;
         float2 suv = uv + motionUV*phase;
         if(any(suv<0) || any(suv>1)) continue;
         float4 tap = sceneColor.SampleLevel(sceneSampler,suv,0);
-        float weight = lerp(1.0, saturate(tap.a), saturate(nativeMask));
+        // Native alpha is a protection mask, not a confidence for every color sample.
+        // Reject across a mask boundary rather than multiplying two global masks.
+        float maskEdge = smoothstep(0.12,0.65,abs(tap.a-center.a));
+        float weight = 1.0-saturate(nativeMask)*maskEdge;
         // Blend flat and rounded shutter profiles without changing the tap count.
         weight *= lerp(1.0, max(0.08, 1.0-4.0*phase*phase), saturate(shutterSoftness));
         if(autoFlow > 0.0) {
             float delta = length((decode(suv)-nativeUV)*dim);
-            float tolerance=2.0+nativeLength*0.35;
-            weight *= 1.0-saturate(autoFlow)*smoothstep(tolerance,tolerance*3.5,delta);
+            float tolerance=1.25+nativeLength*0.22;
+            // Relative vector mismatch catches opposing/foreground motion more gently
+            // than a hard edge threshold and remains fully bypassable at zero.
+            float mismatch=smoothstep(tolerance,tolerance*3.0,delta);
+            weight *= 1.0-saturate(autoFlow)*mismatch;
         }
         if(haveDepth > 0.5 && depthReject > 0.0) {
             float delta = abs(zAt(suv,uint2(w,h))-centerDepth);
@@ -69,7 +80,8 @@ float4 mainPS(float4 pos : SV_Position) : SV_Target {
         weightSum += weight;
     }
     // Retain a stable center as a low-weight fallback when there are few valid taps.
-    float3 result = (sum+center.rgb*0.25)/max(weightSum+0.25,1e-5);
+    float centerWeight = lerp(0.65,0.12,smoothstep(1.0,8.0,pixels));
+    float3 result = (sum+center.rgb*centerWeight)/max(weightSum+centerWeight,1e-5);
     return float4(lerp(center.rgb,result,centerProtection),1);
 }
 )HLSL";

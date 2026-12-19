@@ -26,7 +26,7 @@ extern "C" __declspec(dllexport) const char *DESCRIPTION="F8: capture projection
 namespace {
 struct VS {
     uint32_t hash=0;std::vector<uint8_t> code;
-    bool reflected=false;int viewSlot=-1;unsigned viewBytes=0;
+    bool reflected=false;int viewSlot=-1;unsigned viewBytes=0;int worldSlot=-1;unsigned worldBytes=0;
 };
 struct Snapshot {
     ComPtr<ID3D11DeviceContext> ctx;
@@ -107,6 +107,7 @@ void reflect(VS &v){
    if(!var||FAILED(var->GetDesc(&vd)))continue;
    auto name=lower(vd.Name);
    if(contains(name,"projmatrix")||contains(name,"projectionmatrix")||contains(name,"viewproj"))projection=true;
+   if(name=="worldmatrix"&&vd.Size==64&&cbd.Size<=4096){v.worldSlot=int(slot);v.worldBytes=cbd.Size;}
    if(relevant(name))log("  b%u %s %s offset=%u size=%u",slot,cbd.Name?cbd.Name:"?",vd.Name?vd.Name:"?",vd.StartOffset,vd.Size);
    auto *type=var->GetType();D3D11_SHADER_TYPE_DESC ty{};
    if(type&&SUCCEEDED(type->GetDesc(&ty)))for(UINT m=0;m<std::min(ty.Members,64u);m++){
@@ -120,7 +121,7 @@ void reflect(VS &v){
  }
 }
 void snapshot(ID3D11DeviceContext *ctx,bool vs,unsigned slot,unsigned requested,const char *label){
- if(pending.size()>=6)return;
+ if(pending.size()>=10)return;
  ComPtr<ID3D11Buffer> source;ComPtr<ID3D11DeviceContext1> ctx1;
  UINT first=0,number=0;
  if(SUCCEEDED(ctx->QueryInterface(IID_PPV_ARGS(ctx1.GetAddressOf())))){
@@ -149,7 +150,7 @@ void process(command_list *cmd,unsigned count){
  if(!ctx||ctx->GetType()!=D3D11_DEVICE_CONTEXT_IMMEDIATE)return;
  std::lock_guard<std::recursive_mutex> lock(mutex);
  if(!active.load())return;
- if(count==6){
+ if(count==6||count==3){
   ComPtr<ID3D11PixelShader> ps;ctx->PSGetShader(ps.GetAddressOf(),nullptr,nullptr);
   auto it=pixel.find(reinterpret_cast<uint64_t>(ps.Get()));
   if(it!=pixel.end()){
@@ -163,12 +164,22 @@ void process(command_list *cmd,unsigned count){
   }
  }
  if(count<12)return;
+ // Ignore the small orthographic shadow atlas and unrelated fullscreen work.
+ UINT vpCount=1;D3D11_VIEWPORT vp{};ctx->RSGetViewports(&vpCount,&vp);
+ if(vpCount!=1||vp.Width<960||vp.Height<540||vp.TopLeftX!=0||vp.TopLeftY!=0||vp.Width/vp.Height<1.45f||vp.Width/vp.Height>3.0f)return;
+ ComPtr<ID3D11DepthStencilView> dsv;ctx->OMGetRenderTargets(0,nullptr,dsv.GetAddressOf());if(!dsv)return;
+ ComPtr<ID3D11Resource> dr;dsv->GetResource(dr.GetAddressOf());ComPtr<ID3D11Texture2D> depth;
+ if(!dr||FAILED(dr.As(&depth)))return;
+ D3D11_TEXTURE2D_DESC dd{};depth->GetDesc(&dd);
+ if(dd.Width!=UINT(vp.Width)||dd.Height!=UINT(vp.Height))return;
  ComPtr<ID3D11VertexShader> shader;ctx->VSGetShader(shader.GetAddressOf(),nullptr,nullptr);
  auto v=vertex.find(reinterpret_cast<uint64_t>(shader.Get()));if(v==vertex.end())return;
  if(!v->second.reflected&&reflectionCount<160)reflect(v->second);
  if(v->second.viewSlot>=0&&geometrySamples<2&&logged.insert(v->second.hash).second){
   char name[80];snprintf(name,sizeof(name),"geometry_VS_%08X_b%d",v->second.hash,v->second.viewSlot);
-  ++geometrySamples;snapshot(ctx,true,unsigned(v->second.viewSlot),v->second.viewBytes,name);
+  ++geometrySamples;log("MAIN_GEOMETRY viewport=%ux%u draw=%u hash=%08X",UINT(vp.Width),UINT(vp.Height),count,v->second.hash);
+  snapshot(ctx,true,unsigned(v->second.viewSlot),v->second.viewBytes,name);
+  if(v->second.worldSlot>=0&&v->second.worldSlot!=v->second.viewSlot){snprintf(name,sizeof(name),"geometry_world_VS_%08X_b%d",v->second.hash,v->second.worldSlot);snapshot(ctx,true,unsigned(v->second.worldSlot),v->second.worldBytes,name);}
  }
 }
 bool draw(command_list *cmd,uint32_t n,uint32_t,uint32_t,uint32_t){process(cmd,n);return false;}
@@ -196,7 +207,7 @@ void present(effect_runtime *rt){
  if(key&&!wasDown&&!active.load()){
   ++capture;frame=geometrySamples=reflectionCount=0;logged.clear();pending.clear();
   gotGenerator=gotAO=gotGeneratorVS=false;
-  for(auto &v:vertex){v.second.reflected=false;v.second.viewSlot=-1;v.second.viewBytes=0;}
+  for(auto &v:vertex){v.second.reflected=false;v.second.viewSlot=-1;v.second.viewBytes=0;v.second.worldSlot=-1;v.second.worldBytes=0;}
   log("TEMPORAL_CAPTURE_BEGIN %u cachedVS=%zu bytes=%zu",capture,vertex.size(),cached);if(logfile)fflush(logfile);
   active.store(true);
  }
@@ -206,7 +217,7 @@ void open(HMODULE mod){
  wchar_t path[MAX_PATH]{};DWORD n=GetModuleFileNameW(mod,path,MAX_PATH);if(!n||n>=MAX_PATH)return;
  std::wstring p(path,n);auto dot=p.find_last_of(L'.');if(dot!=std::wstring::npos)p.resize(dot);
  logfile=_wfopen((p+L".log").c_str(),L"w");
- log("Rivals Temporal Input Probe v0.1 | F8 captures eight frames | no rendering changes");if(logfile)fflush(logfile);
+ log("Rivals Temporal Input Probe v0.2 (main-camera filter) | F8 captures eight frames | no rendering changes");if(logfile)fflush(logfile);
 }
 }
 BOOL APIENTRY DllMain(HMODULE mod,DWORD reason,LPVOID){

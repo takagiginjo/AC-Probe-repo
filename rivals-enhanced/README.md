@@ -1,14 +1,11 @@
-# NFS Rivals Enhanced v0.2 — VMB 2.0 + HDR Grade experimental
+# NFS Rivals Enhanced v0.3 — experimental
 
-Install only 00-NFSRivals-Enhanced.addon64 next to the game executable with ReShade 6.7.3 full addon support; remove old probes. Leave native motion blur on. Test offline. The previous v0.1 VMB worked in the user's game; the current changes still need runtime testing.
+Install only the new 00-NFSRivals-Enhanced.addon64 beside the executable with full-addon ReShade 6.7.3. Remove all old versions and probes. Test offline. Keep native motion blur enabled.
 
-## Controls
-- VMB Original / Off / Vector 2.0 / debug; independent from HDR grade. Performance 8, Quality 16 shutter taps; center and validation reads in addition.
-- Native mask rejection 0–100%, default 40%; the old full-strength boolean default is relaxed. Auto vector rejection 0–100%, default 45%. Optional depth rejection default 0. Shutter softness default 30%; length and intensity adjust separately. If native mask/auto rejection was previously turned off, that setting migrates to 0%.
-- HDR scene grading on exact native pre-tonemap input before FXAA and HUD: exposure, contrast, shadows, highlights (negative rolls off bright HDR values), saturation, gamma, temperature, radial chromatic aberration. Neutral values skip the extra pass completely. CA 0–5 px at edge; default 0. Stock tone curves, bloom, color grading LUT and downstream UI remain in place. This is HDR post-process grading, not changing individual lights. An added fullscreen HDR pass is used only when a grade is changed. Stock fallback if dimensions, format, viewport, resources or shader variant are unrecognized.
-- Live tone counters. Reset lighting and CA returns neutral values. Test effects individually; if any black frame, disable HDR grade, send screenshot and ReShade.log.
+The opening page is now Lighting / Tonemapping / CA (select Motion Blur in Settings page at the top). No lower panel scroll is required to switch. Start by setting exposure to +100 (one stop), then reset. See the grade status and HDR/FXAA applied/matched counters. If neither applies, provide ReShade.log and an overlay screenshot. If anything goes black, disable scene grade.
 
-## DLAA
-The 15 captured frames showed full-resolution R8G8_UNORM camera-reprojected motion already scaled/clamped for blur, native FXAA after tonemapping, and no confirmed previous object transforms or raster jitter. Genuine DLAA requires validated unclipped motion in previous-frame convention plus consistent jitter. Do not confuse this blur buffer with a ready DLAA input. No DLAA/DLSS integration in v0.2.
+- VMB: 8/16 taps with screen-stable symmetric stratification to break long streak bands, gentler mask-boundary and vector-difference handling, speed-dependent center weight, new defaults native 10%, auto 25%, depth 0%, shutter softness 55%; quality 16 default. New V3 keys intentionally avoid carrying the earlier Quality/native/flow/softness defaults; sliders can all be set to zero. Camera reprojection, no confirmed per-object motion.
+- Lighting: exposure, contrast, shadows, highlights, saturation, gamma, color temperature, tone shoulder and CA. Neutral default; native HDR scene before stock tone map preferred, exact native FXAA input fallback (display-referred, not HDR) if no HDR grade applied that frame. View-format checks, no unrecognized passes, no backbuffer injection. One extra pass only when non-neutral. HDR grading is post-processing not editing physical lights. LDR fallback cannot recover clipped highlights.
+- DLAA: still pending valid unscaled motion, scene projection/jitter and object transforms. Use the separate v0.2 temporal probe; remove this addon first.
 
-No original game shader bytecode is packaged.
+Runtime behavior and appearance require the user's game test; the CI tests validate C++ build and both embedded HLSL shaders only. No original game bytecode distributed.
