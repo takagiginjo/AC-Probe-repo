@@ -40,7 +40,7 @@ static void init_pipe(device *dev,pipeline_layout,uint32_t n,const pipeline_subo
  }
 }
 static void bind(command_list *cmd,pipeline_stage stage,pipeline p) {
- if(!armed.load(std::memory_order_relaxed)==2||cmd->get_device()->get_api()!=device_api::d3d12) return;
+ if(armed.load(std::memory_order_relaxed)!=2||cmd->get_device()->get_api()!=device_api::d3d12) return;
  std::lock_guard<std::mutex> guard(mx);
  if(events.size()>=30000) return;
  char s[160];snprintf(s,sizeof(s),"bind cmd=%p stage=%u pipeline=%llx",cmd,unsigned(stage),(unsigned long long)p.handle);events.emplace_back(s);
