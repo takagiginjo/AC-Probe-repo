@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.20)
+project(FC27Probe LANGUAGES CXX)
+add_library(FC27Probe SHARED probe.cpp)
+target_compile_features(FC27Probe PRIVATE cxx_std_17)
+target_include_directories(FC27Probe PRIVATE deps/reshade/include)
+target_compile_definitions(FC27Probe PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
+set_target_properties(FC27Probe PROPERTIES OUTPUT_NAME "00-FC27-Targeted-Probe" SUFFIX ".addon64")
