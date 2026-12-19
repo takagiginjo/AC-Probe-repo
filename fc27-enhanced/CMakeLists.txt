@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.20)
+project(FC27Enhanced LANGUAGES CXX)
+add_library(FC27Enhanced SHARED lab.cpp)
+target_compile_features(FC27Enhanced PRIVATE cxx_std_17)
+target_include_directories(FC27Enhanced PRIVATE deps/reshade/include deps/reshade/deps/imgui)
+target_compile_definitions(FC27Enhanced PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
+target_link_libraries(FC27Enhanced PRIVATE user32 d3dcompiler)
+set_target_properties(FC27Enhanced PROPERTIES OUTPUT_NAME "FC27-Enhanced" SUFFIX ".addon64")
