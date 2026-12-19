@@ -14,7 +14,9 @@ extern "C" __declspec(dllexport) const char *DESCRIPTION="Lightweight display-co
 static std::mutex mx;
 static FILE* legion_log=nullptr;
 static bool enabled=false;
-static unsigned frame=0,callbacks=0,applied=0,blocked=0;
+static unsigned frame=0,callbacks=0,applied=0,blocked=0,present_fallbacks=0;
+static std::unordered_map<effect_runtime*,unsigned> begin_frame;
+static std::unordered_map<effect_runtime*,std::unordered_map<uint64_t,resource_view>> present_rtvs;
 struct GraphicsSettings{
  float bloom=0,threshold=.75f,radius=6,ca=0;
  float vignette=0,exposure=0,contrast=1,saturation=1;
@@ -80,9 +82,8 @@ static void release_native(Native&x){if(!x.d)return;if(x.srv.handle)x.d->destroy
 
 
 static bool neutral(const GraphicsSettings&s){return s.bloom==0&&s.ca==0&&s.vignette==0&&s.exposure==0&&s.contrast==1&&s.saturation==1&&s.temperature==0&&s.lighting==1;}
-static void begin_effects(effect_runtime*r,command_list*c,resource_view rtv,resource_view){
+static void apply_color(effect_runtime*r,command_list*c,resource_view rtv,resource_usage target_state){
  if(!r||!c)return;auto*d=r->get_device();if(d->get_api()!=device_api::d3d12)return;
- std::lock_guard<std::mutex>l(mx);++callbacks;
  if(!enabled){native_status="Disabled";return;}
  if(neutral(settings)){native_status="Enabled; all color controls neutral";return;}
  if(!rtv.handle){++blocked;native_status="No effect render target";return;}
@@ -101,8 +102,8 @@ static void begin_effects(effect_runtime*r,command_list*c,resource_view rtv,reso
  if(!x.pipe.handle&&!x.failed){if(!create_native(x,d,fmt,desc)){release_native(x);x=Native{};x.d=d;x.fmt=fmt;x.resource_fmt=desc.texture.format;x.width=desc.texture.width;x.height=desc.texture.height;x.failed=true;}}
  if(x.failed||!x.srv.handle){++blocked;native_status="Native pipeline creation failed; see log";return;}
  resource rr[]={target,x.copy};
- resource_usage before[]={resource_usage::render_target,resource_usage::shader_resource},after[]={resource_usage::copy_source,resource_usage::copy_dest};
- c->barrier(2,rr,before,after);c->copy_resource(target,x.copy);c->barrier(2,rr,after,before);
+ resource_usage before[]={target_state,resource_usage::shader_resource},after[]={resource_usage::copy_source,resource_usage::copy_dest},render[]={resource_usage::render_target,resource_usage::shader_resource};
+ c->barrier(2,rr,before,after);c->copy_resource(target,x.copy);c->barrier(2,rr,after,render);
  c->bind_pipeline(pipeline_stage::all_graphics,x.pipe);
  c->bind_render_targets_and_depth_stencil(1,&rtv,{0});
  viewport v{};v.width=float(x.width);v.height=float(x.height);v.max_depth=1;
@@ -111,14 +112,36 @@ static void begin_effects(effect_runtime*r,command_list*c,resource_view rtv,reso
  auto cfg=settings;cfg.width=float(x.width);cfg.height=float(x.height);cfg.hdr=(fmt==format::r16g16b16a16_float||fmt==format::r11g11b10_float)?1.f:0.f;
  descriptor_table_update u{};u.count=1;u.type=descriptor_type::shader_resource_view;u.descriptors=&x.srv;
  c->push_descriptors(shader_stage::pixel,x.layout,1,u);c->push_constants(shader_stage::pixel,x.layout,0,0,16,&cfg);c->draw(3,1,0,0);
- ++applied;native_status="Display-color pass applied";
+ if(target_state!=resource_usage::render_target)c->barrier(target,resource_usage::render_target,target_state);
+ ++applied;native_status=target_state==resource_usage::present?"Display-color applied (present fallback)":"Display-color pass applied";
  if(applied==1&&legion_log){fprintf(legion_log,"FIRST_APPLIED %ux%u fmt=%u\n",x.width,x.height,unsigned(fmt));fflush(legion_log);}
 }
-static void destroy_runtime(effect_runtime*r){std::lock_guard<std::mutex>l(mx);auto i=native_targets.find(r);if(i==native_targets.end())return;r->get_command_queue()->wait_idle();release_native(i->second);native_targets.erase(i);}
-static void present(effect_runtime*r){std::lock_guard<std::mutex>l(mx);++frame;if(legion_log&&frame%300==0){fprintf(legion_log,"FRAME %u enabled=%u callbacks=%u applied=%u blocked=%u status=%s\n",frame,unsigned(enabled),callbacks,applied,blocked,native_status);fflush(legion_log);}}
+static void begin_effects(effect_runtime*r,command_list*c,resource_view rtv,resource_view){
+ if(!r||!c||r->get_device()->get_api()!=device_api::d3d12)return;std::lock_guard<std::mutex>l(mx);++callbacks;
+ if(begin_frame.count(r)&&begin_frame[r]==frame)return;begin_frame[r]=frame;apply_color(r,c,rtv,resource_usage::render_target);
+}
+static void destroy_runtime(effect_runtime*r){
+ std::lock_guard<std::mutex>l(mx);auto i=native_targets.find(r);auto j=present_rtvs.find(r);
+ if(i!=native_targets.end()||j!=present_rtvs.end()){r->get_command_queue()->wait_idle();if(i!=native_targets.end()){release_native(i->second);native_targets.erase(i);}if(j!=present_rtvs.end()){for(auto&v:j->second)if(v.second.handle)r->get_device()->destroy_resource_view(v.second);present_rtvs.erase(j);}}
+ begin_frame.erase(r);
+}
+static void present(effect_runtime*r){
+ if(!r||r->get_device()->get_api()!=device_api::d3d12)return;
+ std::lock_guard<std::mutex>l(mx);
+ // ReShade can skip begin_effects when no FX techniques are installed. Apply once in
+ // present instead, on its immediate graphics command list, with PRESENT barriers.
+ if(enabled&&!neutral(settings)&&(!begin_frame.count(r)||begin_frame[r]!=frame)){
+ auto*d=r->get_device();auto target=r->get_current_back_buffer();if(target.handle){
+ auto desc=d->get_resource_desc(target);if(desc.type==resource_type::texture_2d&&desc.texture.samples==1){
+ auto&v=present_rtvs[r][target.handle];if(!v.handle){auto f=format_to_default_typed(desc.texture.format);if(!d->create_resource_view(target,resource_usage::render_target,resource_view_desc(f),&v)){++blocked;native_status="Present fallback RTV creation failed";}}
+ if(v.handle){++present_fallbacks;apply_color(r,r->get_command_queue()->get_immediate_command_list(),v,resource_usage::present);}
+ }}
+ }
+ ++frame;if(legion_log&&frame%300==0){fprintf(legion_log,"FRAME %u enabled=%u callbacks=%u present_fallbacks=%u applied=%u blocked=%u status=%s\n",frame,unsigned(enabled),callbacks,present_fallbacks,applied,blocked,native_status);fflush(legion_log);}
+}
 static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::TextUnformatted("FC27 Enhanced v0.2 | Lightweight color test");
  ImGui::Checkbox("Enable display-color test (HUD may be affected)",&enabled);
- ImGui::TextWrapped("%s",native_status);ImGui::Text("Effect callbacks %u | applied %u | blocked %u",callbacks,applied,blocked);
+ ImGui::TextWrapped("%s",native_status);ImGui::Text("Effect callbacks %u | fallback %u | applied %u | blocked %u",callbacks,present_fallbacks,applied,blocked);
  ImGui::TextDisabled("No game draw/descriptor tracking. VMB and DLAA inactive.");
  if(ImGui::Button("Reset color"))settings=GraphicsSettings{};
  ImGui::SliderFloat("Soft bloom",&settings.bloom,0,2);ImGui::SliderFloat("Bloom threshold",&settings.threshold,0,1);ImGui::SliderFloat("Bloom radius",&settings.radius,1,20);
