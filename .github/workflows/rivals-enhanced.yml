@@ -26,3 +26,5 @@ jobs:
             build-rivals-enhanced/Release/*.addon64
             rivals-enhanced/README.md
           if-no-files-found: error
+
+# v0.3 validation
