@@ -21,3 +21,5 @@ jobs:
             build-rivals-temporal/Release/*.addon64
             rivals-temporal-probe/README.md
           if-no-files-found: error
+
+# v0.2 validation
