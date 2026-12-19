@@ -18,6 +18,7 @@
 #include <set>
 #include <string>
 #include <type_traits>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 
@@ -34,15 +35,17 @@ std::atomic<bool> active{false};
 std::unordered_map<uint64_t,Shader> shaders;
 std::set<std::pair<char,uint32_t>> saved;
 std::set<std::pair<uint32_t,uint32_t>> detailed;
+std::set<std::tuple<uint32_t,uint32_t,uintptr_t>> geometry_seen;
 FILE *logfile=nullptr;
 std::wstring output_dir;
 size_t cache_bytes=0;
 unsigned frame=0,capture_id=0,draw_number=0,details=0,trace_lines=0,lines=0;
+unsigned geometry_details=0,post_details=0,geometry_trace=0,post_trace=0;
 bool previous_key=false;
 constexpr size_t cache_limit=192ull*1024*1024;
 constexpr unsigned capture_frames=3, max_details=180, max_trace=850;
 void note(const char *fmt,...) {
-    if(!logfile || lines>=30000) return;
+    if(!logfile || lines>=120000) return;
     ++lines;
     va_list args; va_start(args,fmt); vfprintf(logfile,fmt,args); va_end(args);
     fputc('\n',logfile);
@@ -194,17 +197,20 @@ void process(command_list *cmd,bool compute,bool fullscreen_hint,unsigned count)
         for(unsigned i=0;i<8;i++)if(rt[i]){append(bs,rt[i],'r',i);rt[i]->Release();}
         if(d){append(bs,d,'d',0);d->Release();}
     }
-    bool vr=false,vw=false,depth=false,screen_out=false;unsigned outputs=0;
+    bool vr=false,vw=false,depth=false,screen_out=false;unsigned outputs=0;uintptr_t output_id=0;
     for(const Binding &b:bs){
         if(b.kind=='t'){vr|=b.velocity();depth|=b.depth();}
-        if(b.kind=='r'||b.kind=='u'){vw|=b.velocity();screen_out|=b.screen();++outputs;}
+        if(b.kind=='r'||b.kind=='u'){vw|=b.velocity();screen_out|=b.screen();++outputs;if(!output_id)output_id=b.id;}
     }
     // Screen-sized texture formats are only heuristics. Log all plausible fullscreen
     // stages and all MRT slots (velocity can be a secondary target).
     const bool interesting=vw||vr||(screen_out&&(fullscreen_hint||compute))||(screen_out&&outputs>1);
     if(!interesting)return;
-    if(trace_lines<max_trace && (fullscreen_hint||compute||vw||vr)){
-        ++trace_lines;
+    const bool post=fullscreen_hint||compute;
+    const bool trace_post=post&&post_trace<200;
+    const bool trace_geometry=!post&&(vw||vr)&&geometry_trace<45&&geometry_seen.emplace(mh,vh,output_id).second;
+    if(trace_lines<max_trace && (trace_post||trace_geometry)){
+        ++trace_lines;if(post)++post_trace;else ++geometry_trace;
         note("PASS c=%u frame=%u draw=%u ctx=%s stage=%c ps/cs=%08X vs=%08X count=%u vr=%d vw=%d depth=%d out=%u",
             capture_id,frame,draw_number,ctx->GetType()==D3D11_DEVICE_CONTEXT_DEFERRED?"deferred":"immediate",
             compute?'c':'p',mh,vh,count,vr,vw,depth,outputs);
@@ -212,8 +218,8 @@ void process(command_list *cmd,bool compute,bool fullscreen_hint,unsigned count)
         for(const Binding &b:bs)if(b.screen()&&(b.kind!='t'||b.velocity()||b.depth()||fullscreen_hint||compute))
             note("  %c%u id=0x%llX %ux%u fmt=%u view=%u samples=%u",b.kind,b.slot,(unsigned long long)b.id,b.w,b.h,unsigned(b.format),unsigned(b.view_format),b.samples);
     }
-    if(details>=max_details || !detailed.emplace(mh,vh).second)return;
-    ++details;
+    if(details>=max_details || (post?post_details>=135:geometry_details>=45) || !detailed.emplace(mh,vh).second)return;
+    ++details;if(post)++post_details;else ++geometry_details;
     note("DETAIL %c %08X vs=%08X native=%p",compute?'c':'p',mh,vh,compute?static_cast<void*>(cs.Get()):static_cast<void*>(ps.Get()));
     for(const Binding &b:bs)note("  %c%u id=0x%llX %ux%u fmt=%u view=%u samples=%u flags=0x%X",b.kind,b.slot,(unsigned long long)b.id,b.w,b.h,unsigned(b.format),unsigned(b.view_format),b.samples,b.flags);
     constant_sizes(ctx,compute?'c':'p');if(!compute)constant_sizes(ctx,'v');
@@ -235,7 +241,7 @@ void present(effect_runtime *runtime){
     std::lock_guard<std::mutex> g(mtx);
     if(active.load(std::memory_order_relaxed)){
         note("FRAME_END capture=%u frame=%u draws=%u details=%u trace=%u",capture_id,frame,draw_number,details,trace_lines);
-        draw_number=0;++frame;
+        draw_number=0;geometry_trace=post_trace=0;geometry_seen.clear();++frame;
         if(frame>=capture_frames){
             active.store(false,std::memory_order_relaxed);
             note("CAPTURE_COMPLETE %u saved=%zu cached=%zu cache_bytes=%zu",capture_id,saved.size(),shaders.size(),cache_bytes);
@@ -243,7 +249,7 @@ void present(effect_runtime *runtime){
         if(logfile)fflush(logfile);
     }
     if(key&&!previous_key&&!active.load(std::memory_order_relaxed)){
-        ++capture_id;frame=draw_number=details=trace_lines=0;detailed.clear();
+        ++capture_id;frame=draw_number=details=trace_lines=0;geometry_details=post_details=geometry_trace=post_trace=0;detailed.clear();geometry_seen.clear();
         note("CAPTURE_BEGIN %u (3 presented frames) cached_shaders=%zu bytes=%zu",capture_id,shaders.size(),cache_bytes);
         if(logfile)fflush(logfile);active.store(true,std::memory_order_relaxed);
     }
@@ -255,7 +261,7 @@ void start(HMODULE module){
     std::wstring p(path,n);auto dot=p.find_last_of(L'.');if(dot!=std::wstring::npos)p.resize(dot);
     logfile=_wfopen((p+L".log").c_str(),L"w");
     output_dir=p+L"-shaders";CreateDirectoryW(output_dir.c_str(),nullptr);
-    note("Rivals probe v0.1 | F7 = capture next three frames | no drawing changes");
+    note("Rivals probe v0.1.1 | F7 = capture next three frames | no drawing changes");
     if(logfile)fflush(logfile);
 }
 }
