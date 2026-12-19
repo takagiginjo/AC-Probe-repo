@@ -40,7 +40,7 @@ std::unordered_map<uint64_t,uint32_t> pixel;
 std::set<uint32_t> logged;
 std::vector<Snapshot> pending;
 size_t cached=0;
-unsigned capture=0,frame=0,geometrySamples=0,reflectionCount=0;
+unsigned capture=0,frame=0,geometrySamples=0,reflectionCount=0,screenW=0,screenH=0;
 bool wasDown=false,gotGenerator=false,gotAO=false,gotGeneratorVS=false;
 FILE *logfile=nullptr;
 void log(const char *fmt,...){
@@ -144,6 +144,20 @@ void snapshot(ID3D11DeviceContext *ctx,bool vs,unsigned slot,unsigned requested,
  snap.ctx=ctx;snap.label=label;snap.first=first;snap.count=number;snap.bytes=bytes;
  pending.push_back(std::move(snap));
 }
+void describe(ID3D11Resource *r,const char *label,unsigned slot){
+ if(!r)return;
+ ComPtr<ID3D11Texture2D> t;if(FAILED(r->QueryInterface(IID_PPV_ARGS(t.GetAddressOf()))))return;
+ D3D11_TEXTURE2D_DESC d{};t->GetDesc(&d);
+ log("RESOURCE %s slot=%u ptr=%p size=%ux%u format=%u samples=%u array=%u",label,slot,r,d.Width,d.Height,unsigned(d.Format),d.SampleDesc.Count,d.ArraySize);
+}
+void targets(ID3D11DeviceContext *ctx,const char *label){
+ ID3D11RenderTargetView *rt[8]{};ComPtr<ID3D11DepthStencilView> ds;
+ ctx->OMGetRenderTargets(8,rt,ds.GetAddressOf());
+ for(unsigned i=0;i<8;i++)if(rt[i]){ComPtr<ID3D11Resource> r;rt[i]->GetResource(r.GetAddressOf());describe(r.Get(),label,i);rt[i]->Release();}
+ if(ds){ComPtr<ID3D11Resource> r;ds->GetResource(r.GetAddressOf());describe(r.Get(),"DEPTH",0);}
+ ID3D11ShaderResourceView *srv[16]{};ctx->PSGetShaderResources(0,16,srv);
+ for(unsigned i=0;i<16;i++)if(srv[i]){ComPtr<ID3D11Resource> r;srv[i]->GetResource(r.GetAddressOf());describe(r.Get(),"PS_INPUT",i);srv[i]->Release();}
+}
 void process(command_list *cmd,unsigned count){
  if(!active.load(std::memory_order_relaxed)||cmd->get_device()->get_api()!=device_api::d3d11)return;
  auto *ctx=reinterpret_cast<ID3D11DeviceContext*>(cmd->get_native());
@@ -155,12 +169,12 @@ void process(command_list *cmd,unsigned count){
   auto it=pixel.find(reinterpret_cast<uint64_t>(ps.Get()));
   if(it!=pixel.end()){
    if(it->second==0x974E2C81&&!gotGenerator){
-    gotGenerator=true;snapshot(ctx,false,0,288,"velocity_generator_PS_b0");
+    gotGenerator=true;targets(ctx,"VELOCITY_OUTPUT");snapshot(ctx,false,0,288,"velocity_generator_PS_b0");
    }
    if(it->second==0x974E2C81&&!gotGeneratorVS){
     gotGeneratorVS=true;snapshot(ctx,true,0,288,"velocity_generator_VS_b0");
    }
-   if(it->second==0x8953300A&&!gotAO){gotAO=true;snapshot(ctx,false,0,384,"temporal_AO_PS_b0");}
+   if(it->second==0x8953300A&&!gotAO){gotAO=true;targets(ctx,"AO_OUTPUT");snapshot(ctx,false,0,384,"temporal_AO_PS_b0");}
   }
  }
  if(count<12)return;
@@ -171,13 +185,14 @@ void process(command_list *cmd,unsigned count){
  ComPtr<ID3D11Resource> dr;dsv->GetResource(dr.GetAddressOf());ComPtr<ID3D11Texture2D> depth;
  if(!dr||FAILED(dr.As(&depth)))return;
  D3D11_TEXTURE2D_DESC dd{};depth->GetDesc(&dd);
- if(dd.Width!=UINT(vp.Width)||dd.Height!=UINT(vp.Height))return;
+ if(dd.Width!=UINT(vp.Width)||dd.Height!=UINT(vp.Height)||dd.ArraySize!=1)return;
+ if(screenW&&screenH&&(dd.Width!=screenW||dd.Height!=screenH))return;
  ComPtr<ID3D11VertexShader> shader;ctx->VSGetShader(shader.GetAddressOf(),nullptr,nullptr);
  auto v=vertex.find(reinterpret_cast<uint64_t>(shader.Get()));if(v==vertex.end())return;
  if(!v->second.reflected&&reflectionCount<160)reflect(v->second);
  if(v->second.viewSlot>=0&&geometrySamples<2&&logged.insert(v->second.hash).second){
   char name[80];snprintf(name,sizeof(name),"geometry_VS_%08X_b%d",v->second.hash,v->second.viewSlot);
-  ++geometrySamples;log("MAIN_GEOMETRY viewport=%ux%u draw=%u hash=%08X",UINT(vp.Width),UINT(vp.Height),count,v->second.hash);
+  ++geometrySamples;targets(ctx,"GEOMETRY_OUTPUT");log("MAIN_GEOMETRY viewport=%ux%u draw=%u hash=%08X",UINT(vp.Width),UINT(vp.Height),count,v->second.hash);
   snapshot(ctx,true,unsigned(v->second.viewSlot),v->second.viewBytes,name);
   if(v->second.worldSlot>=0&&v->second.worldSlot!=v->second.viewSlot){snprintf(name,sizeof(name),"geometry_world_VS_%08X_b%d",v->second.hash,v->second.worldSlot);snapshot(ctx,true,unsigned(v->second.worldSlot),v->second.worldBytes,name);}
  }
@@ -205,6 +220,8 @@ void present(effect_runtime *rt){
  std::lock_guard<std::recursive_mutex> lock(mutex);
  if(active.load())finish_frame();
  if(key&&!wasDown&&!active.load()){
+  rt->get_screenshot_width_and_height(&screenW,&screenH);
+  log("DISPLAY %ux%u",screenW,screenH);
   ++capture;frame=geometrySamples=reflectionCount=0;logged.clear();pending.clear();
   gotGenerator=gotAO=gotGeneratorVS=false;
   for(auto &v:vertex){v.second.reflected=false;v.second.viewSlot=-1;v.second.viewBytes=0;v.second.worldSlot=-1;v.second.worldBytes=0;}
@@ -217,7 +234,7 @@ void open(HMODULE mod){
  wchar_t path[MAX_PATH]{};DWORD n=GetModuleFileNameW(mod,path,MAX_PATH);if(!n||n>=MAX_PATH)return;
  std::wstring p(path,n);auto dot=p.find_last_of(L'.');if(dot!=std::wstring::npos)p.resize(dot);
  logfile=_wfopen((p+L".log").c_str(),L"w");
- log("Rivals Temporal Input Probe v0.2 (main-camera filter) | F8 captures eight frames | no rendering changes");if(logfile)fflush(logfile);
+ log("Rivals Temporal Input Probe v0.3 (full-resolution resource survey) | F8 captures eight frames | no rendering changes");if(logfile)fflush(logfile);
 }
 }
 BOOL APIENTRY DllMain(HMODULE mod,DWORD reason,LPVOID){
