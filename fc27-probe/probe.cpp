@@ -19,7 +19,7 @@ struct Shader { uint64_t hash; char type; std::vector<unsigned char> bytes; };
 static std::mutex mx;
 static std::unordered_map<uint64_t,Shader> shaders;
 static std::vector<std::string> events;
-static std::atomic<bool> armed{false};
+static std::atomic<int> armed{0};
 static size_t cached=0, dropped=0;
 static char status_text[256]="Ready. Capture during a match.";
 static std::wstring root;
@@ -40,22 +40,27 @@ static void init_pipe(device *dev,pipeline_layout,uint32_t n,const pipeline_subo
  }
 }
 static void bind(command_list *cmd,pipeline_stage stage,pipeline p) {
- if(!armed.load(std::memory_order_relaxed)||cmd->get_device()->get_api()!=device_api::d3d12) return;
+ if(!armed.load(std::memory_order_relaxed)==2||cmd->get_device()->get_api()!=device_api::d3d12) return;
  std::lock_guard<std::mutex> guard(mx);
  if(events.size()>=30000) return;
  char s[160];snprintf(s,sizeof(s),"bind cmd=%p stage=%u pipeline=%llx",cmd,unsigned(stage),(unsigned long long)p.handle);events.emplace_back(s);
 }
 static bool draw(command_list *cmd,uint32_t vertices,uint32_t instances,uint32_t,uint32_t) {
- if(armed.load(std::memory_order_relaxed)&&cmd->get_device()->get_api()==device_api::d3d12){std::lock_guard<std::mutex> g(mx);if(events.size()<30000){char s[120];snprintf(s,sizeof(s),"draw cmd=%p vertices=%u instances=%u",cmd,vertices,instances);events.emplace_back(s);}}return false;
+ if(armed.load(std::memory_order_relaxed)==2&&cmd->get_device()->get_api()==device_api::d3d12){std::lock_guard<std::mutex> g(mx);if(events.size()<30000){char s[120];snprintf(s,sizeof(s),"draw cmd=%p vertices=%u instances=%u",cmd,vertices,instances);events.emplace_back(s);}}return false;
+}
+static bool draw_indexed(command_list *cmd,uint32_t indices,uint32_t instances,uint32_t,int32_t,uint32_t) {
+ if(armed.load(std::memory_order_relaxed)==2 && cmd->get_device()->get_api()==device_api::d3d12){std::lock_guard<std::mutex> g(mx);if(events.size()<30000){char s[120];snprintf(s,sizeof(s),"draw_indexed cmd=%p indices=%u instances=%u",cmd,indices,instances);events.emplace_back(s);}}return false;
 }
 static bool dispatch(command_list *cmd,uint32_t x,uint32_t y,uint32_t z) {
- if(armed.load(std::memory_order_relaxed)&&cmd->get_device()->get_api()==device_api::d3d12){std::lock_guard<std::mutex> g(mx);if(events.size()<30000){char s[120];snprintf(s,sizeof(s),"dispatch cmd=%p groups=%u,%u,%u",cmd,x,y,z);events.emplace_back(s);}}return false;
+ if(armed.load(std::memory_order_relaxed)==2&&cmd->get_device()->get_api()==device_api::d3d12){std::lock_guard<std::mutex> g(mx);if(events.size()<30000){char s[120];snprintf(s,sizeof(s),"dispatch cmd=%p groups=%u,%u,%u",cmd,x,y,z);events.emplace_back(s);}}return false;
 }
 static void present(effect_runtime *runtime) {
- if(!armed.load() || runtime->get_device()->get_api()!=device_api::d3d12) return;
- armed=false;
+ if(runtime->get_device()->get_api()!=device_api::d3d12) return;
+ if(armed.load()==1){armed=2;return;}
+ if(armed.load()!=2) return;
+ armed=0;
  std::lock_guard<std::mutex> guard(mx);
- wchar_t name[96];swprintf(name,96,L"FC27-Probe-%llu",(unsigned long long)GetTickCount64());
+ auto capture_id=GetTickCount64();wchar_t name[96];swprintf(name,96,L"FC27-Probe-%llu",(unsigned long long)capture_id);
  std::wstring folder=root+L"\\"+name;
  if(!CreateDirectoryW(folder.c_str(),nullptr)){snprintf(status_text,sizeof(status_text),"Could not create capture folder; check permissions.");events.clear();return;}
  FILE *f=_wfopen((folder+L"\\timeline.txt").c_str(),L"w");
@@ -64,20 +69,21 @@ static void present(effect_runtime *runtime) {
  for(auto &s:events)fprintf(f,"%s\n",s.c_str());fclose(f);}
  size_t saved=0;
  for(const auto &pair:shaders){const auto &s=pair.second;wchar_t fn[80];swprintf(fn,80,L"\\%c_%016llx.cso",wchar_t(s.type),(unsigned long long)s.hash);FILE *out=_wfopen((folder+fn).c_str(),L"wb");if(out){if(fwrite(s.bytes.data(),1,s.bytes.size(),out)==s.bytes.size())++saved;fclose(out);}}
- snprintf(status_text,sizeof(status_text),"Capture saved: FC27-Probe-%llu (%zu shader entries).",(unsigned long long)GetTickCount64(),saved);
+ snprintf(status_text,sizeof(status_text),"Capture saved: FC27-Probe-%llu (%zu shader entries).",(unsigned long long)capture_id,saved);
  events.clear();
 }
 static void overlay(effect_runtime *) {
  ImGui::TextUnformatted("FC 27 DX12 probe - diagnostic only");
  ImGui::TextWrapped("During an offline match, click Capture once, close the overlay, and wait for the folder.");
  {std::lock_guard<std::mutex> guard(mx);ImGui::Text("Cached pipelines: %zu; dropped: %zu",shaders.size(),dropped);ImGui::TextWrapped("%s",status_text);}
- if(ImGui::Button("Capture next frame")){std::lock_guard<std::mutex> guard(mx);events.clear();armed=true;snprintf(status_text,sizeof(status_text),"Capture armed.");}
+ if(ImGui::Button("Capture next frame")){std::lock_guard<std::mutex> guard(mx);events.clear();armed=1;snprintf(status_text,sizeof(status_text),"Capture armed.");}
 }
 BOOL APIENTRY DllMain(HMODULE module,DWORD why,LPVOID) {
  if(why==DLL_PROCESS_ATTACH){DisableThreadLibraryCalls(module);wchar_t path[MAX_PATH];DWORD n=GetModuleFileNameW(module,path,MAX_PATH);if(n&&n<MAX_PATH){root.assign(path,n);auto pos=root.find_last_of(L"\\/");if(pos!=std::wstring::npos)root.resize(pos);}if(!reshade::register_addon(module))return FALSE;
  reshade::register_event<reshade::addon_event::init_pipeline>(init_pipe);
  reshade::register_event<reshade::addon_event::bind_pipeline>(bind);
  reshade::register_event<reshade::addon_event::draw>(draw);
+ reshade::register_event<reshade::addon_event::draw_indexed>(draw_indexed);
  reshade::register_event<reshade::addon_event::dispatch>(dispatch);
  reshade::register_event<reshade::addon_event::reshade_present>(present);
  reshade::register_overlay("FC27 DX12 Probe",overlay);
