@@ -1,0 +1,23 @@
+name: NFS Rivals Temporal Input Probe
+on:
+  push:
+    branches: [main]
+    paths: ['rivals-temporal-probe/**', '.github/workflows/rivals-temporal-probe.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - run: git clone --depth 1 --branch v6.7.3 https://github.com/crosire/reshade.git rivals-temporal-probe/deps/reshade
+      - run: cmake -S rivals-temporal-probe -B build-rivals-temporal -G "Visual Studio 17 2022" -A x64
+      - run: cmake --build build-rivals-temporal --config Release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NFSRivals-Temporal-Probe-v0.1
+          path: |
+            build-rivals-temporal/Release/*.addon64
+            rivals-temporal-probe/README.md
+          if-no-files-found: error

@@ -1,0 +1,4 @@
+# Rivals Temporal Input Probe v0.1
+Read-only follow-up for genuine DLAA research. No DLAA yet. Uses F8 to capture eight frames of D3D11 constant-buffer values from the known camera-motion and temporal AO passes, including D3D11.1 offset-aware bindings, and selected geometry vertex shader projection/world/previous history metadata. Bounded to 160 reflected vertex shaders per capture and two geometry buffer samples per frame; it may miss shaders or previous-object transforms, and readback can cause a short hitch. It does not distribute game shaders or change rendering.
+
+Remove Enhanced and previous probe add-ons temporarily, use ReShade 6.7.3 full addon support, launch offline. At rest with stable view, press F8 and wait several seconds. Then accelerate and steer with another moving vehicle in view and press F8 again. Exit normally. Send 00-NFSRivals-Temporal-Probe.log plus ReShade.log. Remove the probe afterward. No online usage.
