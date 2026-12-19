@@ -1,0 +1,20 @@
+name: FC27 Enhanced Experimental
+on:
+  push:
+    paths: ['fc27-enhanced/**', '.github/workflows/fc27-enhanced.yml']
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - run: git clone --depth 1 --branch v6.8.0 https://github.com/crosire/reshade.git fc27-enhanced/deps/reshade
+      - run: git -C fc27-enhanced/deps/reshade submodule update --init --depth 1 deps/imgui
+      - run: cmake -S fc27-enhanced -B build-lab -A x64
+      - run: cmake --build build-lab --config Release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FC27-Enhanced-v0.1-Experimental
+          path: |
+            build-lab/Release/*.addon64
+          if-no-files-found: error
