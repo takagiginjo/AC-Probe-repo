@@ -21,7 +21,7 @@ jobs:
         run: .\build-rivals-enhanced\Release\shader_check.exe
       - uses: actions/upload-artifact@v4
         with:
-          name: NFSRivals-Enhanced-v0.1-VMB2-EXP
+          name: NFSRivals-Enhanced-v0.2-VMB2-HDR-CA-EXP
           path: |
             build-rivals-enhanced/Release/*.addon64
             rivals-enhanced/README.md

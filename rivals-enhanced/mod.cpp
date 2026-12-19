@@ -12,22 +12,33 @@
 #include <mutex>
 #include <unordered_map>
 #include "blur_shader.hpp"
+#include "tone_shader.hpp"
 
 using namespace reshade::api;
 using Microsoft::WRL::ComPtr;
 using Event=reshade::addon_event;
 namespace {
 constexpr char section[]="NFSRivalsEnhanced";
-enum Kind {none,generator,consumer};
+enum Kind {none,generator,consumer,tonemap};
 enum Mode {original,off,vector_blur,velocity_view,mask_view};
 struct Controls {
     float strength,maxPixels,sampleCount,mode,nativeMask,autoFlow,depthReject,haveDepth;
+    float shutterSoftness,lengthScale,unused0,unused1;
 };
-static_assert(sizeof(Controls)==32);
+static_assert(sizeof(Controls)==48);
+struct ToneControls { float exposureEV,contrast,shadows,highlights,saturation,gamma,warmth,chromaticPixels; };
+static_assert(sizeof(ToneControls)==32);
 struct Resources {
     ComPtr<ID3D11PixelShader> shader;
     ComPtr<ID3D11Buffer> cb;
     bool attempted=false;
+    bool toneAttempted=false;
+    ComPtr<ID3D11PixelShader> toneShader;
+    ComPtr<ID3D11Buffer> toneCB;
+    ComPtr<ID3D11Texture2D> toneTexture;
+    ComPtr<ID3D11RenderTargetView> toneRTV;
+    ComPtr<ID3D11ShaderResourceView> toneSRV;
+    UINT toneWidth=0,toneHeight=0;
 };
 struct Capture {
     ComPtr<ID3D11ShaderResourceView> depth;
@@ -39,8 +50,10 @@ std::unordered_map<command_list*,Kind> bound;
 std::unordered_map<command_list*,Capture> captured;
 std::unordered_map<device*,Resources> resources;
 int mode=vector_blur,intensity=100,max_pixels=96,quality=0,depth_rejection=0;
-bool native_mask=true,auto_flow=true;
-unsigned generated=0,matched=0,applied=0,fallback=0;
+int native_rejection=40,flow_rejection=45,shutter_softness=30,length_scale=100;
+bool tone_enabled=true;
+int exposure=0,contrast=0,shadows=0,highlights=0,saturation=100,gamma=100,warmth=0,ca=0;
+unsigned generated=0,matched=0,applied=0,fallback=0,toneMatched=0,toneApplied=0,toneFallback=0;
 thread_local bool inside=false;
 struct Inside { Inside(){inside=true;} ~Inside(){inside=false;} };
 void log(const char *s){reshade::log::message(reshade::log::level::info,s);}
@@ -63,10 +76,11 @@ void init_pipeline(device *dev,pipeline_layout,uint32_t count,const pipeline_sub
     for(uint32_t i=0;i<count;++i){
       if(objects[i].type!=pipeline_subobject_type::pixel_shader||!objects[i].count||!objects[i].data)continue;
       auto &s=*static_cast<const shader_desc*>(objects[i].data);
-      if(!s.code||(s.code_size!=2036&&s.code_size!=4844))continue;
+      if(!s.code||(s.code_size!=2036&&s.code_size!=4844&&s.code_size!=4996&&s.code_size!=4612&&s.code_size!=4864))continue;
       auto h=hash(s.code,s.code_size);
-      Kind k=(s.code_size==2036&&h==0x974E2C81)?generator:(s.code_size==4844&&h==0x9AFA3EC0)?consumer:none;
-      if(k!=none){std::lock_guard<std::recursive_mutex> lock(mutex);known[p.handle]=k;log(k==generator?"[Rivals] Native velocity generator matched.":"[Rivals] Native motion blur matched.");}
+      Kind k=(s.code_size==2036&&h==0x974E2C81)?generator:(s.code_size==4844&&h==0x9AFA3EC0)?consumer:
+           ((s.code_size==4996&&h==0x470BA25C)||(s.code_size==4612&&h==0x8DFB15EC)||(s.code_size==4864&&h==0xB2F2A291))?tonemap:none;
+      if(k!=none){std::lock_guard<std::recursive_mutex> lock(mutex);known[p.handle]=k;log(k==generator?"[Rivals] Native velocity generator matched.":k==consumer?"[Rivals] Native motion blur matched.":"[Rivals] Native tone variant matched.");}
     }
 }
 void destroy_pipeline(device*,pipeline p){std::lock_guard<std::recursive_mutex> lock(mutex);known.erase(p.handle);}
@@ -99,6 +113,79 @@ Resources &prepare(device *dev,ID3D11DeviceContext *ctx){
     if(FAILED(native->CreateBuffer(&d,nullptr,r.cb.GetAddressOf())))r.shader.Reset();
     return r;
 }
+bool grade_active(){
+    return tone_enabled&&(exposure||contrast||shadows||highlights||saturation!=100||gamma!=100||warmth||ca);
+}
+bool prepare_tone(device *dev,ID3D11DeviceContext *ctx,UINT w,UINT h){
+    auto &r=resources[dev];
+    ComPtr<ID3D11Device> native;ctx->GetDevice(native.GetAddressOf());if(!native)return false;
+    Inside internal;
+    if(!r.toneAttempted){
+        r.toneAttempted=true;
+        ComPtr<ID3DBlob> code,error;
+        if(FAILED(D3DCompile(kToneShader,strlen(kToneShader),"RivalsTone",nullptr,nullptr,"gradePS","ps_5_0",
+            D3DCOMPILE_OPTIMIZATION_LEVEL3,0,code.GetAddressOf(),error.GetAddressOf()))){
+            log("[Rivals] Tone shader compile failed; native tonemapping retained.");
+            if(error)log(static_cast<const char*>(error->GetBufferPointer()));return false;
+        }
+        if(FAILED(native->CreatePixelShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,r.toneShader.GetAddressOf())))return false;
+        D3D11_BUFFER_DESC d{};d.ByteWidth=sizeof(ToneControls);d.Usage=D3D11_USAGE_DEFAULT;d.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
+        if(FAILED(native->CreateBuffer(&d,nullptr,r.toneCB.GetAddressOf())))r.toneShader.Reset();
+    }
+    if(!r.toneShader||!r.toneCB)return false;
+    if(r.toneWidth==w&&r.toneHeight==h&&r.toneRTV&&r.toneSRV)return true;
+    r.toneRTV.Reset();r.toneSRV.Reset();r.toneTexture.Reset();r.toneWidth=r.toneHeight=0;
+    D3D11_TEXTURE2D_DESC d{};d.Width=w;d.Height=h;d.MipLevels=1;d.ArraySize=1;
+    d.Format=DXGI_FORMAT_R16G16B16A16_FLOAT;d.SampleDesc.Count=1;d.Usage=D3D11_USAGE_DEFAULT;
+    d.BindFlags=D3D11_BIND_RENDER_TARGET|D3D11_BIND_SHADER_RESOURCE;
+    if(FAILED(native->CreateTexture2D(&d,nullptr,r.toneTexture.GetAddressOf()))||
+       FAILED(native->CreateRenderTargetView(r.toneTexture.Get(),nullptr,r.toneRTV.GetAddressOf()))||
+       FAILED(native->CreateShaderResourceView(r.toneTexture.Get(),nullptr,r.toneSRV.GetAddressOf())))return false;
+    r.toneWidth=w;r.toneHeight=h;return true;
+}
+template<class F> bool apply_tone(command_list *cmd,ID3D11DeviceContext *ctx,ID3D11PixelShader *stock,
+    ID3D11RenderTargetView *rtv,ID3D11DepthStencilView *dsv,ID3D11Resource *target,const D3D11_TEXTURE2D_DESC &td,F issue){
+    ++toneMatched;
+    if(!grade_active())return false;
+    ComPtr<ID3D11ShaderResourceView> source;ctx->PSGetShaderResources(0,1,source.GetAddressOf());
+    auto sr=resource(source.Get());D3D11_TEXTURE2D_DESC sd{};
+    if(!sr||sr.Get()==target||!desc(sr.Get(),sd)||!dims(sd,td)||
+        sd.Format!=DXGI_FORMAT_R16G16B16A16_FLOAT||td.Format!=DXGI_FORMAT_R8G8B8A8_UNORM){++toneFallback;return false;}
+    // Exact fullscreen viewport and single output only. Leave any unexpected state stock.
+    UINT n=1;D3D11_VIEWPORT vp{};ctx->RSGetViewports(&n,&vp);
+    if(n!=1||vp.TopLeftX!=0||vp.TopLeftY!=0||vp.Width!=float(td.Width)||vp.Height!=float(td.Height)){++toneFallback;return false;}
+    ID3D11RenderTargetView *extra[8]{};ctx->OMGetRenderTargets(8,extra,nullptr);
+    bool other=false;for(unsigned i=0;i<8;i++)if(extra[i]){if(i)other=true;extra[i]->Release();}
+    if(other||!prepare_tone(cmd->get_device(),ctx,td.Width,td.Height)){++toneFallback;return false;}
+    auto &r=resources[cmd->get_device()];
+    ToneControls c{exposure*0.01f,contrast*0.01f,shadows*0.01f,highlights*0.01f,
+                   saturation*0.01f,gamma*0.01f,warmth*0.01f,ca*0.1f};
+    ComPtr<ID3D11Buffer> prevCB;ctx->PSGetConstantBuffers(13,1,prevCB.GetAddressOf());
+    ComPtr<ID3D11BlendState> blend;FLOAT factor[4]{};UINT mask=0;ctx->OMGetBlendState(blend.GetAddressOf(),factor,&mask);
+    ComPtr<ID3D11DepthStencilState> depthState;UINT stencilRef=0;ctx->OMGetDepthStencilState(depthState.GetAddressOf(),&stencilRef);
+    {
+        Inside internal;
+        ctx->UpdateSubresource(r.toneCB.Get(),0,nullptr,&c,0,0);
+        ID3D11RenderTargetView *scratch=r.toneRTV.Get();ctx->OMSetRenderTargets(1,&scratch,nullptr);
+        const FLOAT white[4]={1,1,1,1};ctx->OMSetBlendState(nullptr,white,0xffffffffu);
+        ctx->OMSetDepthStencilState(nullptr,0);
+        ID3D11Buffer *cb=r.toneCB.Get();ctx->PSSetConstantBuffers(13,1,&cb);
+        ctx->PSSetShader(r.toneShader.Get(),nullptr,0);
+        // Use the game's existing verified fullscreen draw; no backbuffer or HUD touched.
+        issue(ctx);
+        ctx->OMSetRenderTargets(1,&rtv,dsv);
+        ctx->OMSetBlendState(blend.Get(),factor,mask);
+        ctx->OMSetDepthStencilState(depthState.Get(),stencilRef);
+        ctx->PSSetShader(stock,nullptr,0);
+        ID3D11Buffer *old=prevCB.Get();ctx->PSSetConstantBuffers(13,1,&old);
+        ID3D11ShaderResourceView *graded=r.toneSRV.Get();ctx->PSSetShaderResources(0,1,&graded);
+        issue(ctx);
+        ID3D11ShaderResourceView *originalInput=source.Get();ctx->PSSetShaderResources(0,1,&originalInput);
+    }
+    if(++toneApplied==1)log("[Rivals] Native pre-tonemap grade/CA applied.");
+    return true;
+}
+
 template<class F> bool draw_impl(command_list *cmd,uint32_t count,uint32_t instances,F issue){
     if(inside||count!=6||instances!=1||cmd->get_device()->get_api()!=device_api::d3d11)return false;
     std::lock_guard<std::recursive_mutex> lock(mutex);
@@ -113,6 +200,7 @@ template<class F> bool draw_impl(command_list *cmd,uint32_t count,uint32_t insta
     ctx->OMGetRenderTargets(1,rtv.GetAddressOf(),dsv.GetAddressOf());
     auto target=resource(rtv.Get());
     D3D11_TEXTURE2D_DESC td{};if(!desc(target.Get(),td))return false;
+    if(k->second==tonemap)return apply_tone(cmd,ctx,stock.Get(),rtv.Get(),dsv.Get(),target.Get(),td,issue);
     if(k->second==generator){
         captured.erase(cmd);
         if(td.Format!=DXGI_FORMAT_R8G8_UNORM||td.Width<320||td.Height<180)return false;
@@ -143,7 +231,8 @@ template<class F> bool draw_impl(command_list *cmd,uint32_t count,uint32_t insta
     auto &r=prepare(cmd->get_device(),ctx);
     if(!r.shader||!r.cb){++fallback;return false;}
     Controls controls{float(intensity)*0.01f,float(max_pixels),quality?16.f:8.f,float(mode),
-                      native_mask?1.f:0.f,auto_flow?1.f:0.f,float(depth_rejection)*0.01f,valid_depth?1.f:0.f};
+                      native_rejection*0.01f,flow_rejection*0.01f,depth_rejection*0.01f,valid_depth?1.f:0.f,
+                      shutter_softness*0.01f,length_scale*0.01f,0,0};
     ComPtr<ID3D11Buffer> oldCB;
     ComPtr<ID3D11ShaderResourceView> oldDepth;
     ctx->PSGetConstantBuffers(13,1,oldCB.GetAddressOf());ctx->PSGetShaderResources(0,1,oldDepth.GetAddressOf());
@@ -170,18 +259,38 @@ bool draw_indexed(command_list *cmd,uint32_t v,uint32_t i,uint32_t start,int32_t
 }
 void overlay(effect_runtime*){
     std::lock_guard<std::recursive_mutex> lock(mutex);
-    ImGui::TextUnformatted("NFS Rivals Enhanced | VMB 2.0 EXP");
+    ImGui::TextUnformatted("NFS Rivals Enhanced v0.2 | VMB 2.0 + HDR Grade");
     if(ImGui::Combo("Motion Blur",&mode,"Original\0Off\0Vector 2.0\0Velocity debug\0Native mask debug\0"))
         reshade::set_config_value(nullptr,section,"Mode",mode);
     if(ImGui::Combo("Quality",&quality,"Performance (8)\0Quality (16)\0"))
         reshade::set_config_value(nullptr,section,"Quality",quality);
     if(ImGui::SliderInt("Intensity",&intensity,0,400,"%d%%"))reshade::set_config_value(nullptr,section,"Intensity",intensity);
     if(ImGui::SliderInt("Maximum shutter length (px)",&max_pixels,8,256))reshade::set_config_value(nullptr,section,"MaxPixels",max_pixels);
-    if(ImGui::Checkbox("Respect native protection mask",&native_mask))reshade::set_config_value(nullptr,section,"NativeMask",native_mask);
-    if(ImGui::Checkbox("Automatic vector rejection",&auto_flow))reshade::set_config_value(nullptr,section,"AutoFlow",auto_flow);
+    if(ImGui::SliderInt("Native mask rejection",&native_rejection,0,100,"%d%%"))reshade::set_config_value(nullptr,section,"NativeRejection",native_rejection);
+    if(ImGui::SliderInt("Automatic vector rejection",&flow_rejection,0,100,"%d%%"))reshade::set_config_value(nullptr,section,"FlowRejection",flow_rejection);
+    if(ImGui::SliderInt("Shutter softness",&shutter_softness,0,100,"%d%%"))reshade::set_config_value(nullptr,section,"ShutterSoftness",shutter_softness);
+    if(ImGui::SliderInt("Shutter length",&length_scale,25,250,"%d%%"))reshade::set_config_value(nullptr,section,"LengthScale",length_scale);
     if(ImGui::SliderInt("Optional depth rejection",&depth_rejection,0,100,"%d%%"))reshade::set_config_value(nullptr,section,"Depth",depth_rejection);
     ImGui::Text("Gen %u | native %u | applied %u | fallback %u",generated,matched,applied,fallback);
     ImGui::TextUnformatted("Camera-reprojected native vectors; object motion not yet confirmed.");
+    ImGui::Separator();
+    if(ImGui::Checkbox("Enable HDR grading + CA",&tone_enabled))reshade::set_config_value(nullptr,section,"ToneEnabled",tone_enabled);
+    if(ImGui::SliderInt("Exposure (0.01 EV)",&exposure,-300,300))reshade::set_config_value(nullptr,section,"Exposure",exposure);
+    if(ImGui::SliderInt("Contrast",&contrast,-100,100,"%d%%"))reshade::set_config_value(nullptr,section,"Contrast",contrast);
+    if(ImGui::SliderInt("Shadows",&shadows,-100,100,"%d%%"))reshade::set_config_value(nullptr,section,"Shadows",shadows);
+    if(ImGui::SliderInt("Highlights",&highlights,-100,100,"%d%%"))reshade::set_config_value(nullptr,section,"Highlights",highlights);
+    if(ImGui::SliderInt("Saturation",&saturation,0,200,"%d%%"))reshade::set_config_value(nullptr,section,"Saturation",saturation);
+    if(ImGui::SliderInt("Gamma",&gamma,60,160,"%d%%"))reshade::set_config_value(nullptr,section,"Gamma",gamma);
+    if(ImGui::SliderInt("Temperature",&warmth,-100,100,"%d%%"))reshade::set_config_value(nullptr,section,"Warmth",warmth);
+    if(ImGui::SliderInt("Chromatic aberration (0.1 pixel)",&ca,0,50))reshade::set_config_value(nullptr,section,"CA",ca);
+    if(ImGui::Button("Reset lighting and CA")){
+        exposure=contrast=shadows=highlights=warmth=ca=0;saturation=gamma=100;
+        reshade::set_config_value(nullptr,section,"Exposure",exposure);reshade::set_config_value(nullptr,section,"Contrast",contrast);
+        reshade::set_config_value(nullptr,section,"Shadows",shadows);reshade::set_config_value(nullptr,section,"Highlights",highlights);
+        reshade::set_config_value(nullptr,section,"Saturation",saturation);reshade::set_config_value(nullptr,section,"Gamma",gamma);
+        reshade::set_config_value(nullptr,section,"Warmth",warmth);reshade::set_config_value(nullptr,section,"CA",ca);
+    }
+    ImGui::Text("Tone matched %u | applied %u | fallback %u",toneMatched,toneApplied,toneFallback);
 }
 }
 extern "C" __declspec(dllexport) const char *NAME="NFS Rivals Enhanced";
@@ -193,8 +302,22 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon,HMODULE reshade_mo
     reshade::get_config_value(nullptr,section,"Intensity",intensity);intensity=std::clamp(intensity,0,400);
     reshade::get_config_value(nullptr,section,"MaxPixels",max_pixels);max_pixels=std::clamp(max_pixels,8,256);
     reshade::get_config_value(nullptr,section,"Depth",depth_rejection);depth_rejection=std::clamp(depth_rejection,0,100);
-    reshade::get_config_value(nullptr,section,"NativeMask",native_mask);
-    reshade::get_config_value(nullptr,section,"AutoFlow",auto_flow);
+    // Migrate old disabled protection/rejection settings without carrying over the former binary full-strength default.
+    bool oldMask=true,oldFlow=true;reshade::get_config_value(nullptr,section,"NativeMask",oldMask);reshade::get_config_value(nullptr,section,"AutoFlow",oldFlow);
+    if(!oldMask)native_rejection=0;if(!oldFlow)flow_rejection=0;
+    reshade::get_config_value(nullptr,section,"NativeRejection",native_rejection);native_rejection=std::clamp(native_rejection,0,100);
+    reshade::get_config_value(nullptr,section,"FlowRejection",flow_rejection);flow_rejection=std::clamp(flow_rejection,0,100);
+    reshade::get_config_value(nullptr,section,"ShutterSoftness",shutter_softness);shutter_softness=std::clamp(shutter_softness,0,100);
+    reshade::get_config_value(nullptr,section,"LengthScale",length_scale);length_scale=std::clamp(length_scale,25,250);
+    reshade::get_config_value(nullptr,section,"ToneEnabled",tone_enabled);
+    reshade::get_config_value(nullptr,section,"Exposure",exposure);exposure=std::clamp(exposure,-300,300);
+    reshade::get_config_value(nullptr,section,"Contrast",contrast);contrast=std::clamp(contrast,-100,100);
+    reshade::get_config_value(nullptr,section,"Shadows",shadows);shadows=std::clamp(shadows,-100,100);
+    reshade::get_config_value(nullptr,section,"Highlights",highlights);highlights=std::clamp(highlights,-100,100);
+    reshade::get_config_value(nullptr,section,"Saturation",saturation);saturation=std::clamp(saturation,0,200);
+    reshade::get_config_value(nullptr,section,"Gamma",gamma);gamma=std::clamp(gamma,60,160);
+    reshade::get_config_value(nullptr,section,"Warmth",warmth);warmth=std::clamp(warmth,-100,100);
+    reshade::get_config_value(nullptr,section,"CA",ca);ca=std::clamp(ca,0,50);
     reshade::register_event<Event::init_pipeline>(init_pipeline);
     reshade::register_event<Event::destroy_pipeline>(destroy_pipeline);
     reshade::register_event<Event::bind_pipeline>(bind_pipeline);
@@ -204,7 +327,7 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon,HMODULE reshade_mo
     reshade::register_event<Event::draw_indexed>(draw_indexed);
     reshade::register_event<Event::reshade_present>(present);
     reshade::register_overlay("NFS Rivals Enhanced",overlay);
-    log("[Rivals] Enhanced v0.1 VMB loaded; exact shader guards enabled.");
+    log("[Rivals] Enhanced v0.2 VMB + HDR grade loaded; exact shader guards enabled.");
     return true;
 }
 extern "C" __declspec(dllexport) void AddonUninit(HMODULE addon,HMODULE reshade_module){

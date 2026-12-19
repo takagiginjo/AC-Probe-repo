@@ -3,10 +3,13 @@
 #include <cstdio>
 #include <cstring>
 #include "blur_shader.hpp"
-int main(){
+#include "tone_shader.hpp"
+bool check(const char *s,const char *entry){
  ID3DBlob *code=nullptr,*errors=nullptr;
- HRESULT hr=D3DCompile(kShader,strlen(kShader),"RivalsVMB",nullptr,nullptr,"mainPS","ps_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&code,&errors);
+ HRESULT hr=D3DCompile(s,strlen(s),entry,nullptr,nullptr,entry,"ps_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&code,&errors);
  if(errors){fprintf(stderr,"%s",static_cast<const char*>(errors->GetBufferPointer()));errors->Release();}
  if(code)code->Release();
- return FAILED(hr)?1:0;
+ printf("%s: %s\n",entry,SUCCEEDED(hr)?"passed":"failed");
+ return SUCCEEDED(hr);
 }
+int main(){return check(kShader,"mainPS")&&check(kToneShader,"gradePS")?0:1;}
