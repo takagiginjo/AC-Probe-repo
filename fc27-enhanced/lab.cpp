@@ -22,6 +22,10 @@ static thread_local bool internal=false;
 static unsigned frame=0,hits=0,applied=0,blocked=0,mb_hits=0,last_frame=~0u;
 static unsigned shader_matches=0, scene_binds=0, scene_draws=0, indexed_draws=0, shape_rejects=0, rt_rejects=0, resource_rejects=0, size_rejects=0;
 static constexpr uint64_t scene_hash=0x05e9b91a3a3efb7aull;
+static constexpr uint64_t temporal_hash=0x599e8946c5916607ull;
+static unsigned temporal_matches=0,temporal_dispatches=0,velocity_resolved=0,velocity_readable=0;
+static std::unordered_map<uint64_t,bool> temporal_pipelines;
+static std::unordered_map<uint64_t,std::unordered_map<uint32_t,resource>> descriptor_velocity;
 static command_queue* graphics_queue=nullptr;
 static bool isdx(device*d){return d->get_api()==device_api::d3d12;}
 struct Texture{resource_desc desc;resource_view srv={0};};
@@ -32,6 +36,7 @@ struct VB{resource res;uint64_t offset;uint32_t stride;};
 struct State{
  pipeline p={0};pipeline_stage stages=pipeline_stage::all_graphics;bool target=false,inside=false,unsupported=false;
  std::vector<resource_view> rt;resource_view ds={0};
+ bool temporal=false;descriptor_table temporal_table={0};resource temporal_motion={0};unsigned temporal_frame=~0u;
  std::vector<viewport> vp;std::vector<rect> scissors;
  std::unordered_map<dynamic_state,uint32_t> dynamic;
  std::vector<Table> tables;std::vector<Push> pushes;std::vector<Constants> constants;
@@ -47,24 +52,62 @@ struct Motion{resource_usage state;command_queue*q;unsigned frame;};
 static std::unordered_map<uint64_t,Motion> submitted;
 static uint64_t hash(const void*p,size_t n){uint64_t h=14695981039346656037ull;auto b=(const unsigned char*)p;while(n--){h^=*b++;h*=1099511628211ull;}return h;}
 static void init_res(device*d,const resource_desc&r,const subresource_data*,resource_usage,resource h){if(internal||!isdx(d)||r.type!=resource_type::texture_2d||r.texture.width<640||r.texture.height<360)return;std::lock_guard<std::mutex>l(mx);textures[h.handle]={r,{0}};}
-static void destroy_res(device*d,resource h){if(internal||!isdx(d))return;std::lock_guard<std::mutex>l(mx);textures.erase(h.handle);submitted.erase(h.handle);motion_seen.erase(h.handle);}
+static void destroy_res(device*d,resource h){if(internal||!isdx(d))return;std::lock_guard<std::mutex>l(mx);textures.erase(h.handle);submitted.erase(h.handle);motion_seen.erase(h.handle);for(auto&heap:descriptor_velocity)for(auto i=heap.second.begin();i!=heap.second.end();)if(i->second.handle==h.handle)i=heap.second.erase(i);else ++i;}
 static void init_view(device*d,resource r,resource_usage kind,const resource_view_desc&v,resource_view h){if(internal||!isdx(d))return;std::lock_guard<std::mutex>l(mx);views.erase(h.handle);auto i=textures.find(r.handle);if(i==textures.end())return;views[h.handle]=r;if((unsigned(kind)&unsigned(resource_usage::shader_resource))&&v.format==format::r16g16_float)i->second.srv=h;}
 static void destroy_view(device*d,resource_view h){if(internal||!isdx(d))return;std::lock_guard<std::mutex>l(mx);auto v=views.find(h.handle);if(v!=views.end()){auto t=textures.find(v->second.handle);if(t!=textures.end()&&t->second.srv.handle==h.handle)t->second.srv={0};views.erase(v);}}
-static void init_pipe(device*d,pipeline_layout,uint32_t n,const pipeline_subobject*s,pipeline p){if(internal||!isdx(d))return;bool target=false;for(unsigned i=0;i<n;i++)if(s[i].type==pipeline_subobject_type::pixel_shader&&s[i].data&&s[i].count){auto*a=static_cast<const shader_desc*>(s[i].data);for(unsigned j=0;j<s[i].count;j++)if(a[j].code&&a[j].code_size&&hash(a[j].code,a[j].code_size)==scene_hash)target=true;}if(target){std::lock_guard<std::mutex>l(mx);pipelines[p.handle]=true;++shader_matches;if(legion_log&&shader_matches<=8){fprintf(legion_log,"SCENE_SHADER pipeline=%llx\n",(unsigned long long)p.handle);fflush(legion_log);}}}
-static void destroy_pipe(device*d,pipeline p){if(internal||!isdx(d))return;std::lock_guard<std::mutex>l(mx);pipelines.erase(p.handle);}
+static void init_pipe(device*d,pipeline_layout,uint32_t n,const pipeline_subobject*s,pipeline p){if(internal||!isdx(d))return;bool target=false,temporal=false;for(unsigned i=0;i<n;i++)if((s[i].type==pipeline_subobject_type::pixel_shader||s[i].type==pipeline_subobject_type::compute_shader)&&s[i].data&&s[i].count){auto*a=static_cast<const shader_desc*>(s[i].data);for(unsigned j=0;j<s[i].count;j++)if(a[j].code&&a[j].code_size){auto h=hash(a[j].code,a[j].code_size);if(s[i].type==pipeline_subobject_type::pixel_shader&&h==scene_hash)target=true;if(s[i].type==pipeline_subobject_type::compute_shader&&h==temporal_hash)temporal=true;}}
+ if(temporal){std::lock_guard<std::mutex>l(mx);temporal_pipelines[p.handle]=true;++temporal_matches;}
+ if(target){std::lock_guard<std::mutex>l(mx);pipelines[p.handle]=true;++shader_matches;if(legion_log&&shader_matches<=8){fprintf(legion_log,"SCENE_SHADER pipeline=%llx\n",(unsigned long long)p.handle);fflush(legion_log);}}}
+static void destroy_pipe(device*d,pipeline p){if(internal||!isdx(d))return;std::lock_guard<std::mutex>l(mx);pipelines.erase(p.handle);temporal_pipelines.erase(p.handle);}
 static void reset(command_list*c){if(internal)return;std::lock_guard<std::mutex>l(mx);lists.erase(c);pending.erase(c);}
-static void bind(command_list*c,pipeline_stage stage,pipeline p){if(!enabled.load(std::memory_order_relaxed))return;if(internal||!isdx(c->get_device()))return;std::lock_guard<std::mutex>l(mx);if(unsigned(stage)&unsigned(pipeline_stage::pixel_shader)){auto&s=lists[c];s.p=p;s.stages=stage;s.target=pipelines.count(p.handle)!=0;if(s.target)++scene_binds;}}
+static void bind(command_list*c,pipeline_stage stage,pipeline p){if(!enabled.load(std::memory_order_relaxed))return;if(internal||!isdx(c->get_device()))return;std::lock_guard<std::mutex>l(mx);if(unsigned(stage)&unsigned(pipeline_stage::compute_shader))lists[c].temporal=temporal_pipelines.count(p.handle)!=0;if(unsigned(stage)&unsigned(pipeline_stage::pixel_shader)){auto&s=lists[c];s.p=p;s.stages=stage;s.target=pipelines.count(p.handle)!=0;if(s.target)++scene_binds;}}
 static void rt(command_list*c,uint32_t n,const resource_view*v,resource_view ds){if(!enabled.load(std::memory_order_relaxed))return;if(internal||!isdx(c->get_device()))return;std::lock_guard<std::mutex>l(mx);auto&s=lists[c];s.rt.clear();if(n&&v)s.rt.assign(v,v+n);s.ds=ds;if(false&&n>=5&&v){auto a=views.find(v[4].handle);if(a!=views.end()){auto t=textures.find(a->second.handle);if(t!=textures.end()&&(t->second.desc.texture.format==format::r16g16_float||t->second.desc.texture.format==format::r16g16_typeless))motion_seen[a->second.handle]=frame;}}}
 static bool begin(command_list*c,uint32_t,const render_pass_render_target_desc*,const render_pass_depth_stencil_desc*,render_pass_flags){if(!enabled.load(std::memory_order_relaxed))return false;if(!internal&&isdx(c->get_device())){std::lock_guard<std::mutex>l(mx);lists[c].inside=true;}return false;}
 static bool end(command_list*c){if(!enabled.load(std::memory_order_relaxed))return false;if(!internal&&isdx(c->get_device())){std::lock_guard<std::mutex>l(mx);lists[c].inside=false;}return false;}
 static void vp(command_list*c,uint32_t first,uint32_t n,const viewport*v){if(!enabled.load(std::memory_order_relaxed))return;if(internal||!isdx(c->get_device()))return;std::lock_guard<std::mutex>l(mx);if(!v||first>=16||n>16-first)return;auto&a=lists[c].vp;if(a.size()<first+n)a.resize(first+n);for(unsigned i=0;i<n;i++)a[first+i]=v[i];}
 static void sc(command_list*c,uint32_t first,uint32_t n,const rect*v){if(!enabled.load(std::memory_order_relaxed))return;if(internal||!isdx(c->get_device()))return;std::lock_guard<std::mutex>l(mx);if(!v||first>=16||n>16-first)return;auto&a=lists[c].scissors;if(a.size()<first+n)a.resize(first+n);for(unsigned i=0;i<n;i++)a[first+i]=v[i];}
 static void dyn(command_list*c,uint32_t n,const dynamic_state*k,const uint32_t*v){if(!enabled.load(std::memory_order_relaxed))return;if(internal||!isdx(c->get_device()))return;std::lock_guard<std::mutex>l(mx);if(!k||!v)return;for(unsigned i=0;i<n;i++)lists[c].dynamic[k[i]]=v[i];}
-static void tables(command_list*c,shader_stage st,pipeline_layout lay,uint32_t first,uint32_t n,const descriptor_table*t,uint32_t no,const uint32_t*o){if(!enabled.load(std::memory_order_relaxed))return;if(internal||!isdx(c->get_device()))return;std::lock_guard<std::mutex>l(mx);auto&s=lists[c];if(no||!t||n>64){s.unsupported=true;return;}for(unsigned i=0;i<n;i++){bool found=false;for(auto&a:s.tables)if(a.stage==st&&a.first==first+i){a.layout=lay;a.tables={t[i]};found=true;break;}if(!found)s.tables.push_back({st,lay,first+i,{t[i]}, {}});}}
+static void tables(command_list*c,shader_stage st,pipeline_layout lay,uint32_t first,uint32_t n,const descriptor_table*t,uint32_t no,const uint32_t*o){if(!enabled.load(std::memory_order_relaxed))return;if(internal||!isdx(c->get_device()))return;std::lock_guard<std::mutex>l(mx);auto&s=lists[c];if(!t||n>64){s.unsupported=true;return;}if(unsigned(st)&unsigned(shader_stage::compute)){if(first<=1&&1-first<n)s.temporal_table=t[1-first];}if(!(unsigned(st)&unsigned(shader_stage::all_graphics)))return;if(no){s.unsupported=true;return;}for(unsigned i=0;i<n;i++){bool found=false;for(auto&a:s.tables)if(a.stage==st&&a.first==first+i){a.layout=lay;a.tables={t[i]};found=true;break;}if(!found)s.tables.push_back({st,lay,first+i,{t[i]}, {}});}}
 static void push(command_list*c,shader_stage st,pipeline_layout lay,uint32_t param,const descriptor_table_update&u){if(!enabled.load(std::memory_order_relaxed))return;if(internal||!isdx(c->get_device()))return;std::lock_guard<std::mutex>l(mx);auto&s=lists[c];if(u.type!=descriptor_type::constant_buffer||u.count!=1||!u.descriptors){s.unsupported=true;return;}Push p{st,lay,param,u,{*(const buffer_range*)u.descriptors}};p.update.descriptors=nullptr;for(auto&a:s.pushes)if(a.stage==st&&a.param==param&&a.update.binding==u.binding){a=std::move(p);return;}s.pushes.push_back(std::move(p));}
 static void constants(command_list*c,shader_stage st,pipeline_layout lay,uint32_t param,uint32_t first,uint32_t n,const void*v){if(!enabled.load(std::memory_order_relaxed))return;if(internal||!isdx(c->get_device()))return;std::lock_guard<std::mutex>l(mx);auto&s=lists[c];if(!v||n>64||s.constants.size()>128){s.unsupported=true;return;}auto*b=(const uint32_t*)v;for(auto&a:s.constants)if(a.stage==st&&a.param==param&&a.first==first&&a.data.size()==n){a.layout=lay;a.data.assign(b,b+n);return;}s.constants.push_back({st,lay,param,first,std::vector<uint32_t>(b,b+n)});}
 static void vb(command_list*c,uint32_t first,uint32_t n,const resource*b,const uint64_t*o,const uint32_t*s){if(!enabled.load(std::memory_order_relaxed))return;if(internal||!isdx(c->get_device()))return;std::lock_guard<std::mutex>l(mx);if(!b||n>32)return;for(unsigned i=0;i<n;i++)lists[c].vb[first+i]={b[i],o?o[i]:0,s?s[i]:0};}
 static void ib(command_list*c,resource b,uint64_t o,uint32_t s){if(!enabled.load(std::memory_order_relaxed))return;if(internal||!isdx(c->get_device()))return;std::lock_guard<std::mutex>l(mx);auto&a=lists[c];a.ib=b;a.iboff=o;a.ibsize=s;}
+// Track only candidate RG16 resources in CPU/GPU descriptor copies while enabled.
+static bool location(device*d,descriptor_table t,uint32_t binding,descriptor_heap&heap,uint32_t&offset){if(!t.handle)return false;d->get_descriptor_heap_offset(t,binding,0,&heap,&offset);return heap.handle!=0;}
+static bool update_velocity(device*d,uint32_t n,const descriptor_table_update*u){
+ if(internal||!enabled.load(std::memory_order_relaxed)||!isdx(d)||!u)return false;
+ std::lock_guard<std::mutex>l(mx);
+ for(unsigned j=0;j<n;j++){const auto&a=u[j];descriptor_heap heap={0};uint32_t off=0;if(!location(d,a.table,a.binding,heap,off))continue;
+ if(a.count>4096){descriptor_velocity.erase(heap.handle);continue;}
+ auto hi=descriptor_velocity.find(heap.handle);
+ for(unsigned i=0;i<a.count;i++){if(hi!=descriptor_velocity.end())hi->second.erase(off+i);if(a.type!=descriptor_type::shader_resource_view||!a.descriptors)continue;
+ auto v=static_cast<const resource_view*>(a.descriptors)[i];auto vi=views.find(v.handle);if(vi==views.end())continue;
+ auto ti=textures.find(vi->second.handle);if(ti==textures.end()||!ti->second.srv.handle)continue;auto&desc=ti->second.desc.texture;
+ if(desc.width!=1920||desc.height!=1080||desc.samples!=1||desc.levels!=1||desc.depth_or_layers!=1)continue;
+ descriptor_velocity[heap.handle][off+i]=vi->second;hi=descriptor_velocity.find(heap.handle);if(hi->second.size()>8192){hi->second.clear();break;}}
+ }if(descriptor_velocity.size()>128)descriptor_velocity.clear();return false;
+}
+static bool copy_velocity(device*d,uint32_t n,const descriptor_table_copy*a){
+ if(internal||!enabled.load(std::memory_order_relaxed)||!isdx(d)||!a)return false;
+ std::lock_guard<std::mutex>l(mx);
+ for(unsigned j=0;j<n;j++){auto&v=a[j];descriptor_heap sh={0},dh={0};uint32_t so=0,doo=0;
+ if(!location(d,v.dest_table,v.dest_binding,dh,doo))continue;
+ if(v.count>4096){descriptor_velocity.erase(dh.handle);continue;}
+ std::vector<std::pair<uint32_t,resource>> copied;
+ if(location(d,v.source_table,v.source_binding,sh,so)){auto src=descriptor_velocity.find(sh.handle);if(src!=descriptor_velocity.end())for(unsigned i=0;i<v.count;i++){auto e=src->second.find(so+i);if(e!=src->second.end())copied.push_back({i,e->second});}}
+ auto dest=descriptor_velocity.find(dh.handle);if(dest!=descriptor_velocity.end())for(unsigned i=0;i<v.count;i++)dest->second.erase(doo+i);
+ for(auto&e:copied)descriptor_velocity[dh.handle][doo+e.first]=e.second;auto check=descriptor_velocity.find(dh.handle);if(check!=descriptor_velocity.end()&&check->second.size()>8192)check->second.clear();
+ }if(descriptor_velocity.size()>128)descriptor_velocity.clear();return false;
+}
+static bool dispatch_velocity(command_list*c,uint32_t,uint32_t,uint32_t){
+ if(internal||!enabled.load(std::memory_order_relaxed)||!isdx(c->get_device()))return false;
+ std::lock_guard<std::mutex>l(mx);auto li=lists.find(c);if(li==lists.end()||!li->second.temporal)return false;
+ auto&s=li->second;++temporal_dispatches;s.temporal_motion={0};s.temporal_frame=~0u;descriptor_heap heap={0};uint32_t off=0;
+ if(!location(c->get_device(),s.temporal_table,1,heap,off))return false;
+ auto hi=descriptor_velocity.find(heap.handle);if(hi==descriptor_velocity.end())return false;auto ei=hi->second.find(off);if(ei==hi->second.end())return false;
+ auto t=textures.find(ei->second.handle);if(t==textures.end()||!t->second.srv.handle)return false;
+ s.temporal_motion=ei->second;s.temporal_frame=frame;++velocity_resolved;return false;
+}
 static void barriers(command_list*c,uint32_t n,const resource*r,const resource_usage*,const resource_usage*next){if(!enabled.load(std::memory_order_relaxed))return;if(internal||!isdx(c->get_device())||!r||!next)return;std::lock_guard<std::mutex>l(mx);for(unsigned i=0;i<n;i++){auto t=textures.find(r[i].handle);if(t==textures.end())continue;auto f=t->second.desc.texture.format;if(f!=format::r16g16_float&&f!=format::r16g16_typeless)continue;pending[c][r[i].handle]=next[i];}}
 static void execute(command_queue*q,command_list*c){if(internal||!isdx(c->get_device()))return;std::lock_guard<std::mutex>l(mx);auto i=pending.find(c);if(i!=pending.end())for(auto&p:i->second)submitted[p.first]={p.second,q,frame};}
 
@@ -191,14 +234,12 @@ static bool scene_draw(command_list*c,uint32_t n,uint32_t inst,uint32_t first,ui
  if(last_raw!=unsigned(rawfmt)||last_res!=unsigned(d.texture.format)){last_raw=unsigned(rawfmt);last_res=unsigned(d.texture.format);if(legion_log){fprintf(legion_log,"SCENE_FORMAT view=%u resource=%u resolved=%u usage=%x\n",last_raw,last_res,unsigned(fmt),unsigned(d.usage));fflush(legion_log);}}
  if(fmt!=format::b8g8r8a8_unorm&&fmt!=format::r8g8b8a8_unorm&&fmt!=format::r10g10b10a2_unorm&&fmt!=format::r16g16b16a16_float&&fmt!=format::r11g11b10_float&&fmt!=format::r8g8b8a8_unorm_srgb&&fmt!=format::b8g8r8a8_unorm_srgb&&fmt!=format::b8g8r8x8_unorm&&fmt!=format::b8g8r8x8_unorm_srgb&&fmt!=format::r16g16b16a16_unorm&&fmt!=format::r32g32b32a32_float){++blocked;native_status="Blocked: unsupported color format (see SCENE_FORMAT in log)";return false;}
  if(format_to_typeless(fmt)!=format_to_typeless(d.texture.format)){++blocked;native_status="Blocked: incompatible view/resource formats";return false;}
- if(cfg.enabled_mb>.5f||cfg.debug>.5f){
- auto pi=pending.find(c);unsigned matches=0;
- if(pi!=pending.end())for(const auto &z:pi->second){
- if(z.second!=resource_usage::shader_resource)continue;
- auto x=textures.find(z.first);if(x==textures.end()||!x->second.srv.handle)continue;
- auto &q=x->second.desc.texture;if(q.width!=1920||q.height!=1080||q.samples!=1||q.levels!=1||q.depth_or_layers!=1)continue;
- ++matches;motion=x->second.srv;}
- if(matches!=1)motion={0};
+ if((cfg.enabled_mb>.5f||cfg.debug>.5f)&&s.temporal_motion.handle&&s.temporal_frame==frame){
+ auto t=textures.find(s.temporal_motion.handle);auto pi=pending.find(c);
+ if(t!=textures.end()&&t->second.srv.handle&&pi!=pending.end()&&s.temporal_motion.handle!=target.handle){
+ auto st=pi->second.find(s.temporal_motion.handle);
+ if(st!=pi->second.end()&&st->second==resource_usage::shader_resource){motion=t->second.srv;++velocity_readable;}
+ }
  }
  saved=s;last_frame=frame;
  }
@@ -221,12 +262,13 @@ static bool scene_draw(command_list*c,uint32_t n,uint32_t inst,uint32_t first,ui
 }
 static bool draw(command_list*c,uint32_t n,uint32_t inst,uint32_t first,uint32_t fi){return scene_draw(c,n,inst,first,fi,false,0);}
 static bool indexed(command_list*c,uint32_t n,uint32_t inst,uint32_t first,int32_t base_vertex,uint32_t fi){return scene_draw(c,n,inst,first,fi,true,base_vertex);}
-static void present(effect_runtime*r){if(!isdx(r->get_device()))return;std::lock_guard<std::mutex>l(mx);++frame;if(legion_log&&frame%120==0){fprintf(legion_log,"FRAME %u enabled=%u hits=%u applied=%u blocked=%u velocity=%u status=%s shader=%u binds=%u draws=%u indexed=%u shape_reject=%u rt_reject=%u resource_reject=%u size_reject=%u\n",frame,unsigned(enabled.load()),hits,applied,blocked,mb_hits,native_status,shader_matches,scene_binds,scene_draws,indexed_draws,shape_rejects,rt_rejects,resource_rejects,size_rejects);fflush(legion_log);}}
-static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::TextUnformatted("FC27 Enhanced v0.1.2 | Native Graphics");
- bool e=enabled.load();if(ImGui::Checkbox("Enable experimental graphics",&e)){lists.clear();pending.clear();enabled=e;}
+static void present(effect_runtime*r){if(!isdx(r->get_device()))return;std::lock_guard<std::mutex>l(mx);++frame;if(legion_log&&frame%120==0){fprintf(legion_log,"FRAME %u enabled=%u hits=%u applied=%u blocked=%u velocity=%u status=%s shader=%u binds=%u draws=%u indexed=%u shape_reject=%u rt_reject=%u resource_reject=%u size_reject=%u temporal=%u temporal_dispatch=%u resolved=%u readable=%u\n",frame,unsigned(enabled.load()),hits,applied,blocked,mb_hits,native_status,shader_matches,scene_binds,scene_draws,indexed_draws,shape_rejects,rt_rejects,resource_rejects,size_rejects,temporal_matches,temporal_dispatches,velocity_resolved,velocity_readable);fflush(legion_log);}}
+static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::TextUnformatted("FC27 Enhanced v0.1.3 | Native Graphics");
+ bool e=enabled.load();if(ImGui::Checkbox("Enable experimental graphics",&e)){lists.clear();pending.clear();descriptor_velocity.clear();enabled=e;}
  ImGui::TextWrapped("%s",native_status);ImGui::Text("Matched %u | applied %u | blocked %u | velocity %u",hits,applied,blocked,mb_hits);
  ImGui::Text("Shader %u | binds %u | draws %u (indexed %u)",shader_matches,scene_binds,scene_draws,indexed_draws);
  ImGui::Text("Rejected shape %u | RT %u | resource %u | size %u",shape_rejects,rt_rejects,resource_rejects,size_rejects);
+ ImGui::Text("Temporal PSO %u | dispatch %u | resolved %u | readable %u",temporal_matches,temporal_dispatches,velocity_resolved,velocity_readable);
  if(ImGui::Button("Reset graphics"))settings=GraphicsSettings{};
  auto toggle=[](const char*name,float&v){bool b=v>.5;if(ImGui::Checkbox(name,&b))v=b?1.f:0.f;};
  toggle("Vector preview (experimental)",settings.debug);
@@ -236,16 +278,16 @@ static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::Tex
  ImGui::SliderFloat("Vector scale",&settings.scale,0,2);
  ImGui::SliderFloat("Velocity rejection",&settings.rejection,0,1);
  toggle("Flip Y",settings.flip);
- ImGui::TextDisabled("Single readable RG16F candidate only; DLSS not active");
+ ImGui::TextDisabled("Targeted RG16F: compute param 1 / slot 1; same-list readable only");
  
  ImGui::Separator();ImGui::SliderFloat("Soft bloom",&settings.bloom,0,2);ImGui::SliderFloat("Bloom threshold",&settings.threshold,0,1);ImGui::SliderFloat("Bloom radius",&settings.radius,1,20);ImGui::SliderFloat("Chromatic aberration",&settings.ca,0,3);ImGui::SliderFloat("Vignette",&settings.vignette,0,1);
  ImGui::SliderFloat("Exposure",&settings.exposure,-1,1);ImGui::SliderFloat("Lighting intensity",&settings.pad0,0,2);ImGui::SliderFloat("Contrast",&settings.contrast,.5,1.5);ImGui::SliderFloat("Saturation",&settings.saturation,0,2);ImGui::SliderFloat("Temperature",&settings.temperature,-1,1);
  ImGui::TextDisabled("No external FX; no capture hooks; 1080p scene-only experiment.");
 }
-BOOL APIENTRY DllMain(HMODULE m,DWORD reason,LPVOID){if(reason==DLL_PROCESS_ATTACH){if(!reshade::register_addon(m))return FALSE;wchar_t p[MAX_PATH];DWORD n=GetModuleFileNameW(m,p,MAX_PATH);if(n&&n<MAX_PATH){std::wstring path(p,n);path.resize(path.find_last_of(L'.'));legion_log=_wfopen((path+L".log").c_str(),L"w");}if(legion_log){fprintf(legion_log,"FC27 Enhanced v0.1.2 native graphics; capture removed\n");fflush(legion_log);}
+BOOL APIENTRY DllMain(HMODULE m,DWORD reason,LPVOID){if(reason==DLL_PROCESS_ATTACH){if(!reshade::register_addon(m))return FALSE;wchar_t p[MAX_PATH];DWORD n=GetModuleFileNameW(m,p,MAX_PATH);if(n&&n<MAX_PATH){std::wstring path(p,n);path.resize(path.find_last_of(L'.'));legion_log=_wfopen((path+L".log").c_str(),L"w");}if(legion_log){fprintf(legion_log,"FC27 Enhanced v0.1.3 native graphics; capture removed\n");fflush(legion_log);}
 using reshade::addon_event;
 #define REG(e,f) reshade::register_event<addon_event::e>(f)
-REG(init_resource,init_res);REG(destroy_resource,destroy_res);REG(init_resource_view,init_view);REG(destroy_resource_view,destroy_view);REG(init_pipeline,init_pipe);REG(destroy_pipeline,destroy_pipe);REG(reset_command_list,reset);REG(destroy_command_list,reset);REG(bind_pipeline,bind);REG(bind_render_targets_and_depth_stencil,rt);REG(begin_render_pass,begin);REG(end_render_pass,end);REG(bind_viewports,vp);REG(bind_scissor_rects,sc);REG(bind_pipeline_states,dyn);REG(bind_descriptor_tables,tables);REG(push_descriptors,push);REG(push_constants,constants);REG(bind_vertex_buffers,vb);REG(bind_index_buffer,ib);REG(barrier,barriers);REG(draw,draw);REG(draw_indexed,indexed);REG(reshade_present,present);
+REG(init_resource,init_res);REG(destroy_resource,destroy_res);REG(init_resource_view,init_view);REG(destroy_resource_view,destroy_view);REG(init_pipeline,init_pipe);REG(destroy_pipeline,destroy_pipe);REG(reset_command_list,reset);REG(destroy_command_list,reset);REG(bind_pipeline,bind);REG(bind_render_targets_and_depth_stencil,rt);REG(begin_render_pass,begin);REG(end_render_pass,end);REG(bind_viewports,vp);REG(bind_scissor_rects,sc);REG(bind_pipeline_states,dyn);REG(bind_descriptor_tables,tables);REG(push_descriptors,push);REG(push_constants,constants);REG(bind_vertex_buffers,vb);REG(bind_index_buffer,ib);REG(barrier,barriers);REG(update_descriptor_tables,update_velocity);REG(copy_descriptor_tables,copy_velocity);REG(dispatch,dispatch_velocity);REG(draw,draw);REG(draw_indexed,indexed);REG(reshade_present,present);
 #undef REG
 reshade::register_overlay("FC27 Enhanced",overlay);
 }else if(reason==DLL_PROCESS_DETACH){reshade::unregister_overlay("FC27 Enhanced",overlay);reshade::unregister_addon(m);if(legion_log)fclose(legion_log);}return TRUE;}
